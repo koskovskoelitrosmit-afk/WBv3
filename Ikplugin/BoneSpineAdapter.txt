@@ -673,7 +673,14 @@ local function addLabel(part)
 
 	billboard.Parent = part
 end
-
+local function findPartBySuffix(rigModel, partName)
+	for _, obj in ipairs(rigModel:GetDescendants()) do
+		if obj:IsA("BasePart") and obj.Name:match(partName .. "$") then
+			return obj
+		end
+	end
+	return nil
+end
 local function ensureControl(rig, name, cframe, color, size, shape)
 	local IkModel 
 	if rig:FindFirstChild("IK") then
@@ -724,7 +731,7 @@ local function ensureControl(rig, name, cframe, color, size, shape)
 	addLabel(part)
 	if autopodviazka ==true then
 
-		attachWithMotor6D(IkModel.HumanoidRootPart,part,part.Name)
+		attachWithMotor6D(findPartBySuffix(IkModel,"HumanoidRootPart"),part,part.Name)
 	end
 
 	return part, true

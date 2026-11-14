@@ -680,7 +680,14 @@ local function addLabel(part)
 
 	billboard.Parent = part
 end
-
+local function findPartBySuffix(rigModel, partName)
+	for _, obj in ipairs(rigModel:GetDescendants()) do
+		if obj:IsA("BasePart") and obj.Name:match(partName .. "$") then
+			return obj
+		end
+	end
+	return nil
+end
 local function ensureControl(rig, name, position, color, size, shape)
 	local IkModel 
 	if rig:FindFirstChild("IK") then
@@ -690,7 +697,11 @@ local function ensureControl(rig, name, position, color, size, shape)
 		IkModel.Name = "IK"
 		local HM = Instance.new("Humanoid",IkModel)
 		HM.Name = "Humanoid"
-		local IKRoot = rig.HumanoidRootPart:Clone()
+		local IKRoot
+		local rootpartfinded = findPartBySuffix(rig,"HumanoidRootPart")
+		IKRoot = rootpartfinded:Clone()
+		
+		
 		IKRoot.Parent = IkModel
 		if IKRoot:FindFirstChild("Root") then
 			IKRoot:FindFirstChild("Root"):Destroy()
@@ -731,7 +742,7 @@ local function ensureControl(rig, name, position, color, size, shape)
 	addLabel(part)
 	if autopodviazka ==true then
 
-		attachWithMotor6D(IkModel.HumanoidRootPart,part,part.Name)
+		attachWithMotor6D(findPartBySuffix(IkModel,"HumanoidRootPart"),part,part.Name)
 	end
 	return part
 end
@@ -739,9 +750,6 @@ end
 function module.EnsureControls(rig)
 	if not rig or not rig:IsA("Model") then
 		return false, "выделен не Model"
-	end
-	if not rig:FindFirstChildOfClass("Humanoid") then
-		return false, "в риге нет Humanoid"
 	end
 
 	local meta = module.Rebind(rig)

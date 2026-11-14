@@ -158,7 +158,7 @@ end)
 -- ============================================================
 local function getRig()
 	for _, item in SelectionService:Get() do
-		if item:IsA("Model") and item:FindFirstChildOfClass("Humanoid") then
+		if item:IsA("Model")  then
 			return item
 		end
 

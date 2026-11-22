@@ -1,0 +1,1046 @@
+--!nonstrict
+--[[
+    Utils / IKBoneHandle  1.0.0-bones
+
+    ОТДЕЛЬНЫЕ КОСТИ КАК IK-ХЭНДЛЫ.
+
+    Любая Bone с атрибутами IK* получает хэндл (Part "<Имя>_BoneHandle").
+    Двигаешь хэндл (руками, MoonAnimator, скриптом) — двигается эта кость
+    (меняется Bone.Transform; меш, Motor6D, C0/C1 не трогаются).
+
+    Все настройки хранятся АТРИБУТАМИ НА КОСТИ (сохраняются в плейсе, правятся в Properties):
+        IKHandle       (bool)   true = подключить при Toggle IK; false = никогда. Или CollectionService-тег "IKBoneHandle".
+        IKEnabled      (bool)   false = хэндл временно не управляет костью.             [true]
+        IKRelativeTo   (string) "Parent" | "World" | "Root" | имя кости/детали рига.   ["Parent"]
+                                Алиас: IKFollowBone.
+        IKChannels     (string) "PR" | "P" | "R" | "None".                              ["PR"]
+        IKWeight       (number) 0..1, влияние хэндла.                                   [1]
+        IKPinChildren  (bool)   true = дочерние кости остаются на месте.                [false]
+        IKVisible      (bool)   false = хэндл невидим (для кода/игры).                  [true]
+
+    ЧТО ТАКОЕ HOME И IKRelativeTo
+        Home — родное (rest) положение кости в мире. Хэндл создаётся в нём.
+        Хэндл показывает позицию «в нулевой позе» выбранной системы отсчёта:
+            цель = (Fcur * Frest^-1) * handle.CFrame
+        где F — то, относительно чего считаем (Parent = родительская кость). Если хэндл на Home —
+        кость просто следует за F. Так спина уже посчитана, когда считается хэндл-кость.
+
+    КОД (работает и в плагине, и в игре):
+        local IK = require(path.IKBoneHandle)
+        IK.Attach(rig, "TailBone", { RelativeTo = "TorsoBone.003", Weight = 1 })
+        IK.SetOffset(rig, "TailBone", CFrame.new(0, 0.5, 0) * CFrame.Angles(0, math.rad(30), 0))
+        IK.Start(rig)                       -- свой цикл (в плагине решает IKToggle)
+        local ik = IK.new(rig)              -- или объект-обёртка
+        ik:TweenOffset("TailBone", CFrame.new(), 0.4)
+
+    Порядок решения при Toggle IK: спина/голова -> ноги/руки -> IKAttach -> ЭТОТ МОДУЛЬ.
+    Кости, принадлежащие цепочке спины, тоже можно использовать — хэндл перезапишет их Transform.
+]]
+
+local RunService = game:GetService("RunService")
+local CollectionService = game:GetService("CollectionService")
+local TweenService = game:GetService("TweenService")
+
+local module = {}
+module.Version = "1.0.0-bones"
+
+module.Config = {
+	Enabled = true,
+
+	Tag = "IKBoneHandle",
+	HandleSuffix = "_BoneHandle",
+	HandleValueName = "IKBone", -- ObjectValue внутри хэндла -> Bone
+
+	HandleSize = 0.45,
+	HandleColor = Color3.fromRGB(255, 170, 60),
+	HandleTransparency = 0.2,
+
+	-- создавать хэндлы автоматически при Bind (по атрибутам / тегу)
+	AutoCreateHandles = true,
+
+	-- возвращать кости в нулевую позу, если SolveRig давно не вызывали (Toggle IK выключили).
+	-- nil = авто: true внутри плагина (есть shared._IKRigGlobal), false в игре.
+	AutoRestoreWhenIdle = nil,
+	IdleRestoreSeconds = 0.35,
+
+	Attr = {
+		Handle = "IKHandle",
+		Enabled = "IKEnabled",
+		RelativeTo = "IKRelativeTo",
+		RelativeToAlt = "IKFollowBone",
+		Channels = "IKChannels",
+		Weight = "IKWeight",
+		PinChildren = "IKPinChildren",
+		Visible = "IKVisible",
+	},
+
+	Defaults = {
+		Enabled = true,
+		RelativeTo = "Parent",
+		Channels = "PR",
+		Weight = 1,
+		PinChildren = false,
+		Visible = true,
+	},
+}
+
+local CFG = module.Config
+local A = CFG.Attr
+
+local states = setmetatable({}, { __mode = "k" })
+local warned = {}
+local watcherConn = nil
+
+-- ============================================================
+-- Утилиты
+-- ============================================================
+local function warnOnce(message)
+	if warned[message] then
+		return
+	end
+	warned[message] = true
+	warn("[IKBoneHandle] " .. tostring(message))
+end
+
+local function getState(rig)
+	local st = states[rig]
+	if not st then
+		st = {
+			rig = rig,
+			bindings = {},
+			byBone = {},
+			written = {}, -- bone -> последний записанный нами Transform
+			bound = false,
+			active = false,
+			lastSolve = 0,
+			driver = nil,
+		}
+		states[rig] = st
+	end
+	return st
+end
+
+local function sameCF(a, b)
+	if (a.Position - b.Position).Magnitude > 1e-4 then
+		return false
+	end
+	if (a.XVector - b.XVector).Magnitude > 1e-3 then
+		return false
+	end
+	if (a.YVector - b.YVector).Magnitude > 1e-3 then
+		return false
+	end
+	return true
+end
+
+local function depthOf(inst)
+	local d = 0
+	local p = inst.Parent
+	while p do
+		d += 1
+		p = p.Parent
+	end
+	return d
+end
+
+local function getRoot(rig)
+	local humanoid = rig:FindFirstChildOfClass("Humanoid")
+	if humanoid and humanoid.RootPart then
+		return humanoid.RootPart
+	end
+	if rig:IsA("Model") and rig.PrimaryPart then
+		return rig.PrimaryPart
+	end
+	for _, descendant in rig:GetDescendants() do
+		if descendant:IsA("BasePart") and descendant.Name == "HumanoidRootPart" then
+			return descendant
+		end
+	end
+	return rig:FindFirstChildWhichIsA("BasePart", true)
+end
+
+local function findBone(rig, name)
+	for _, descendant in rig:GetDescendants() do
+		if descendant:IsA("Bone") and descendant.Name == name then
+			return descendant
+		end
+	end
+	return nil
+end
+
+local function meshOf(bone)
+	local current = bone.Parent
+	while current do
+		if current:IsA("MeshPart") then
+			return current
+		end
+		current = current.Parent
+	end
+	return nil
+end
+
+-- rest-поза кости в пространстве меша (только Bone.CFrame, без Transform)
+local function restLocal(bone, mesh)
+	local cf = bone.CFrame
+	local parent = bone.Parent
+
+	while parent and parent ~= mesh do
+		if parent:IsA("Bone") then
+			cf = parent.CFrame * cf
+		else
+			return mesh.CFrame:ToObjectSpace(bone.WorldCFrame)
+		end
+		parent = parent.Parent
+	end
+
+	if not parent then
+		return mesh.CFrame:ToObjectSpace(bone.WorldCFrame)
+	end
+
+	return cf
+end
+
+-- текущая поза кости в пространстве меша (с учётом Transform всей цепочки)
+local function poseLocal(bone, mesh)
+	local cf = bone.CFrame * bone.Transform
+	local parent = bone.Parent
+
+	while parent and parent ~= mesh do
+		if parent:IsA("Bone") then
+			cf = parent.CFrame * parent.Transform * cf
+		else
+			return mesh.CFrame:ToObjectSpace(bone.WorldCFrame)
+		end
+		parent = parent.Parent
+	end
+
+	return cf
+end
+
+function module.GetRigOf(inst)
+	local first = nil
+	local model = inst:FindFirstAncestorOfClass("Model")
+	while model do
+		first = first or model
+		if model:FindFirstChildOfClass("Humanoid") then
+			return model
+		end
+		model = model:FindFirstAncestorOfClass("Model")
+	end
+	if first then
+		return first
+	end
+	if inst:IsA("Bone") then
+		local mesh = meshOf(inst)
+		return mesh and mesh.Parent or nil
+	end
+	return nil
+end
+
+local function toBone(rig, value)
+	if typeof(value) == "Instance" then
+		return value:IsA("Bone") and value or nil
+	end
+	if type(value) == "string" then
+		return findBone(rig, value)
+	end
+	return nil
+end
+
+local function readString(bone, ...)
+	for _, attr in { ... } do
+		local v = bone:GetAttribute(attr)
+		if type(v) == "string" and v ~= "" then
+			return v
+		end
+	end
+	return nil
+end
+
+local function readRelativeTo(bone)
+	return readString(bone, A.RelativeTo, A.RelativeToAlt) or "Parent"
+end
+
+-- ============================================================
+-- Хэндлы
+-- ============================================================
+local function styleHandle(part, visible)
+	part.Anchored = true
+	part.CanCollide = false
+	part.CanTouch = false
+	part.CanQuery = false
+	part.CastShadow = false
+	part.Massless = true
+	part.Locked = false
+	part.Material = Enum.Material.Neon
+	part.TopSurface = Enum.SurfaceType.Smooth
+	part.BottomSurface = Enum.SurfaceType.Smooth
+	part.Transparency = visible and CFG.HandleTransparency or 1
+
+	local label = part:FindFirstChild("IKLabel")
+	if label and label:IsA("BillboardGui") then
+		label.Enabled = visible
+	end
+end
+
+local function createHandle(rig, bone, mesh, restCF)
+	local part = Instance.new("Part")
+	part.Name = bone.Name .. CFG.HandleSuffix
+	part.Shape = Enum.PartType.Ball
+	part.Size = Vector3.one * CFG.HandleSize
+	part.Color = CFG.HandleColor
+	part.CFrame = mesh.CFrame * restCF
+
+	local billboard = Instance.new("BillboardGui")
+	billboard.Name = "IKLabel"
+	billboard.AlwaysOnTop = true
+	billboard.Size = UDim2.fromOffset(150, 22)
+	billboard.StudsOffset = Vector3.new(0, 0.6, 0)
+
+	local label = Instance.new("TextLabel")
+	label.Name = "Label"
+	label.BackgroundTransparency = 1
+	label.Size = UDim2.fromScale(1, 1)
+	label.Font = Enum.Font.Code
+	label.TextScaled = true
+	label.TextColor3 = CFG.HandleColor
+	label.TextStrokeColor3 = Color3.new(0, 0, 0)
+	label.TextStrokeTransparency = 0.35
+	label.Text = bone.Name
+	label.Parent = billboard
+	billboard.Parent = part
+
+	local link = Instance.new("ObjectValue")
+	link.Name = CFG.HandleValueName
+	link.Value = bone
+	link.Parent = part
+
+	styleHandle(part, bone:GetAttribute(A.Visible) ~= false)
+	part.Parent = rig
+	return part
+end
+
+local function indexHandles(rig)
+	local index = {}
+	for _, child in rig:GetChildren() do
+		if child:IsA("BasePart") then
+			local link = child:FindFirstChild(CFG.HandleValueName)
+			if link and link:IsA("ObjectValue") and link.Value then
+				index[link.Value] = child
+			end
+		end
+	end
+	return index
+end
+
+-- ============================================================
+-- Системы отсчёта (IKRelativeTo)
+-- ============================================================
+local function resolveFrame(rig, b, name)
+	local frame = { name = name, kind = "Parent" }
+	local lname = string.lower(name)
+
+	if name == "" or lname == "parent" then
+		return frame
+	end
+
+	if lname == "world" then
+		frame.kind = "World"
+		return frame
+	end
+
+	local inst = nil
+	if lname == "root" or lname == "rig" then
+		inst = getRoot(rig)
+	else
+		inst = rig:FindFirstChild(name, true)
+	end
+
+	if inst and inst:IsA("Model") then
+		inst = inst.PrimaryPart or inst:FindFirstChildWhichIsA("BasePart", true)
+	end
+
+	if not inst then
+		warnOnce(b.bone.Name .. ": IKRelativeTo '" .. name .. "' не найден, использую Parent")
+		return frame
+	end
+
+	if inst == b.bone or inst:IsDescendantOf(b.bone) then
+		warnOnce(b.bone.Name .. ": IKRelativeTo не может быть самой костью или её потомком, использую Parent")
+		return frame
+	end
+
+	if inst:IsA("Bone") then
+		local fmesh = meshOf(inst)
+		if not fmesh then
+			warnOnce(b.bone.Name .. ": у '" .. name .. "' нет MeshPart, использую Parent")
+			return frame
+		end
+		frame.kind = "Bone"
+		frame.inst = inst
+		frame.mesh = fmesh
+		frame.restRel = b.mesh.CFrame:ToObjectSpace(fmesh.CFrame * restLocal(inst, fmesh))
+	elseif inst:IsA("BasePart") then
+		frame.kind = "Part"
+		frame.inst = inst
+		frame.restRel = b.mesh.CFrame:ToObjectSpace(inst.CFrame)
+	else
+		warnOnce(b.bone.Name .. ": IKRelativeTo '" .. name .. "' должен быть Bone или BasePart, использую Parent")
+	end
+
+	return frame
+end
+
+-- возвращает (текущая поза системы, её родная поза в мире)
+local function frameCFrames(b, parentPose)
+	local f = b.frame
+	local meshCF = b.mesh.CFrame
+
+	if f.kind == "Parent" then
+		return meshCF * parentPose, meshCF * b.parentRest
+	elseif f.kind == "World" then
+		return CFrame.identity, CFrame.identity
+	elseif f.kind == "Bone" then
+		return f.mesh.CFrame * poseLocal(f.inst, f.mesh), meshCF * f.restRel
+	end
+
+	return f.inst.CFrame, meshCF * f.restRel
+end
+
+local function parentPoseOf(b)
+	if b.parentIsBone then
+		return poseLocal(b.bone.Parent, b.mesh)
+	end
+	return CFrame.identity
+end
+
+local function deltaOf(st, b)
+	local want = readRelativeTo(b.bone)
+	if not b.frame or b.frame.name ~= want then
+		b.frame = resolveFrame(st.rig, b, want)
+	end
+	local curF, restF = frameCFrames(b, parentPoseOf(b))
+	return curF * restF:Inverse()
+end
+
+local function homeOf(b)
+	return b.mesh.CFrame * b.restLocal
+end
+
+-- ============================================================
+-- Bind
+-- ============================================================
+function module.Bind(rig)
+	local st = getState(rig)
+	local oldBy = st.byBone
+	st.bindings = {}
+	st.byBone = {}
+
+	local idx = indexHandles(rig)
+
+	local global = shared._IKRigGlobal
+	local spine = global and global.utils and global.utils.BoneSpineAdapter
+	local spineChain = spine and spine.Config and spine.Config.Spine and spine.Config.Spine.Chain
+
+	for _, d in rig:GetDescendants() do
+		if d:IsA("Bone") then
+			local flag = d:GetAttribute(A.Handle)
+			local want = flag ~= false
+				and (flag == true or CollectionService:HasTag(d, CFG.Tag) or idx[d] ~= nil)
+
+			if want then
+				local mesh = meshOf(d)
+				if not mesh then
+					warnOnce("Bone " .. d.Name .. ": не найден MeshPart")
+				else
+					local b = {
+						bone = d,
+						mesh = mesh,
+						restLocal = restLocal(d, mesh),
+						handle = idx[d],
+						parentIsBone = d.Parent ~= nil and d.Parent:IsA("Bone"),
+						depth = depthOf(d),
+					}
+					b.order = b.depth
+					b.parentRest = b.parentIsBone and restLocal(d.Parent, mesh) or CFrame.identity
+					b.pinned = oldBy[d] and oldBy[d].pinned or nil
+
+					if not b.handle and CFG.AutoCreateHandles then
+						b.handle = createHandle(rig, d, mesh, b.restLocal)
+					elseif b.handle then
+						styleHandle(b.handle, d:GetAttribute(A.Visible) ~= false)
+					end
+
+					if spineChain and table.find(spineChain, d.Name) then
+						warnOnce(d.Name .. " входит в цепочку спины: хэндл перезапишет её Transform")
+					end
+
+					table.insert(st.bindings, b)
+					st.byBone[d] = b
+				end
+			end
+		end
+	end
+
+	for _, b in st.bindings do
+		b.frame = resolveFrame(rig, b, readRelativeTo(b.bone))
+		if b.frame.kind == "Bone" then
+			b.order = math.max(b.depth, depthOf(b.frame.inst) + 0.5)
+		end
+	end
+
+	table.sort(st.bindings, function(x, y)
+		if x.order ~= y.order then
+			return x.order < y.order
+		end
+		return x.bone.Name < y.bone.Name
+	end)
+
+	st.bound = true
+	return #st.bindings
+end
+
+function module.Rescan(rig)
+	local st = getState(rig)
+	st.bound = false
+	return module.Bind(rig)
+end
+
+-- ============================================================
+-- Решатель
+-- ============================================================
+local function releasePinned(st, b)
+	if b.pinned then
+		for child in b.pinned do
+			if child.Parent then
+				child.Transform = CFrame.identity
+			end
+			st.written[child] = nil
+		end
+		b.pinned = nil
+	end
+end
+
+local function solveBinding(st, b)
+	local bone, mesh = b.bone, b.mesh
+	if not bone.Parent or not mesh.Parent then
+		return
+	end
+
+	local handle = b.handle
+	if handle and not handle.Parent then
+		handle = nil
+		b.handle = nil
+	end
+
+	local written = st.written
+	local cur = bone.Transform
+	local last = written[bone]
+	-- если Transform равен тому, что записали мы — базой считаем нулевую позу;
+	-- иначе кто-то другой (анимация / адаптер) уже выставил позу, берём её
+	local base = (last and sameCF(cur, last)) and CFrame.identity or cur
+
+	local weight = bone:GetAttribute(A.Weight)
+	weight = type(weight) == "number" and math.clamp(weight, 0, 1) or 1
+
+	local enabled = handle ~= nil
+		and bone:GetAttribute(A.Enabled) ~= false
+		and bone:GetAttribute(A.Handle) ~= false
+
+	if not enabled or weight <= 0 then
+		if last then
+			bone.Transform = base
+			written[bone] = nil
+		end
+		releasePinned(st, b)
+		return
+	end
+
+	local parentPose = parentPoseOf(b)
+	local meshCF = mesh.CFrame
+	local fromParent = meshCF * parentPose * bone.CFrame
+	local natural = fromParent * base
+
+	local want = readRelativeTo(bone)
+	if not b.frame or b.frame.name ~= want then
+		b.frame = resolveFrame(st.rig, b, want)
+	end
+	local curF, restF = frameCFrames(b, parentPose)
+	local eff = (curF * restF:Inverse()) * handle.CFrame
+
+	local channels = bone:GetAttribute(A.Channels)
+	channels = type(channels) == "string" and string.upper(channels) or "PR"
+	local usePos = string.find(channels, "P", 1, true) ~= nil
+	local useRot = string.find(channels, "R", 1, true) ~= nil
+
+	local pos = usePos and eff.Position or natural.Position
+	local rot = useRot and eff or natural
+	local target = CFrame.new(pos) * (rot - rot.Position)
+
+	local solved = fromParent:ToObjectSpace(target)
+	local final = weight >= 0.9999 and solved or base:Lerp(solved, weight)
+
+	-- дочерние кости остаются на месте
+	if bone:GetAttribute(A.PinChildren) == true then
+		local newWorld = fromParent * final
+		b.pinned = b.pinned or {}
+		for _, child in bone:GetChildren() do
+			if child:IsA("Bone") and not st.byBone[child] then
+				local ccur = child.Transform
+				local clast = written[child]
+				local cbase = (clast and sameCF(ccur, clast)) and CFrame.identity or ccur
+				local before = natural * child.CFrame * cbase
+				local t = (newWorld * child.CFrame):ToObjectSpace(before)
+				child.Transform = t
+				written[child] = t
+				b.pinned[child] = true
+			end
+		end
+	elseif b.pinned then
+		releasePinned(st, b)
+	end
+
+	bone.Transform = final
+	written[bone] = final
+end
+
+local function shouldAutoRestore()
+	if CFG.AutoRestoreWhenIdle ~= nil then
+		return CFG.AutoRestoreWhenIdle
+	end
+	return shared._IKRigGlobal ~= nil
+end
+
+local function ensureWatcher()
+	if watcherConn then
+		return
+	end
+	watcherConn = RunService.Heartbeat:Connect(function()
+		if not shouldAutoRestore() then
+			return
+		end
+		local now = os.clock()
+		for rig, st in states do
+			if st.active and not st.driver and now - st.lastSolve > CFG.IdleRestoreSeconds then
+				module.Restore(rig)
+			end
+		end
+	end)
+end
+
+function module.SolveRig(rig)
+	if not CFG.Enabled or not rig then
+		return
+	end
+
+	local st = getState(rig)
+	if not st.bound then
+		module.Bind(rig)
+	end
+
+	st.lastSolve = os.clock()
+	st.active = true
+	ensureWatcher()
+
+	for _, b in st.bindings do
+		local ok, err = pcall(solveBinding, st, b)
+		if not ok then
+			warnOnce("solve " .. b.bone.Name .. ": " .. tostring(err))
+		end
+	end
+end
+
+function module.Restore(rig)
+	local st = states[rig]
+	if not st then
+		return
+	end
+
+	for bone in st.written do
+		if bone.Parent then
+			bone.Transform = CFrame.identity
+		end
+	end
+
+	st.written = {}
+	for _, b in st.bindings do
+		b.pinned = nil
+	end
+	st.bound = false -- следующий SolveRig перечитает атрибуты/теги
+	st.active = false
+end
+
+function module.GetSample(rig)
+	local sample = {}
+	local st = states[rig]
+	if st then
+		for bone in st.written do
+			if bone.Parent then
+				sample[bone.Name] = bone.Transform
+			end
+		end
+	end
+	return sample
+end
+
+-- ============================================================
+-- Теги / подключение
+-- ============================================================
+local ATTR_KEYS = { "Enabled", "RelativeTo", "Channels", "Weight", "PinChildren", "Visible" }
+
+function module.Tag(bone, settings)
+	settings = settings or {}
+	bone:SetAttribute(A.Handle, true)
+	CollectionService:AddTag(bone, CFG.Tag)
+
+	for _, key in ATTR_KEYS do
+		local attr = A[key]
+		local value = settings[key]
+		if typeof(value) == "Instance" then
+			value = value.Name
+		end
+		if value ~= nil then
+			bone:SetAttribute(attr, value)
+		elseif key == "RelativeTo" and bone:GetAttribute(A.RelativeToAlt) ~= nil then
+			-- уже задано через IKFollowBone
+		elseif bone:GetAttribute(attr) == nil then
+			bone:SetAttribute(attr, CFG.Defaults[key])
+		end
+	end
+end
+
+local function needBinding(rig, boneOrName)
+	local st = getState(rig)
+	if not st.bound then
+		module.Bind(rig)
+	end
+	local bone = toBone(rig, boneOrName)
+	if not bone then
+		warnOnce("кость не найдена: " .. tostring(boneOrName))
+		return nil
+	end
+	local b = st.byBone[bone]
+	if not b then
+		warnOnce(bone.Name .. ": нет IKHandle. Сначала IKBoneHandle.Attach(rig, bone)")
+		return nil
+	end
+	return b, st
+end
+
+function module.Attach(rig, target, settings)
+	local list = typeof(target) == "Instance" and { target } or target
+	local bones = {}
+
+	for _, value in list do
+		local bone = toBone(rig or (typeof(value) == "Instance" and module.GetRigOf(value)), value)
+		if bone then
+			rig = rig or module.GetRigOf(bone)
+			module.Tag(bone, settings)
+			table.insert(bones, bone)
+		else
+			warnOnce("Attach: кость не найдена: " .. tostring(value))
+		end
+	end
+
+	if not rig or #bones == 0 then
+		return nil
+	end
+
+	local st = getState(rig)
+	st.bound = false
+	module.Bind(rig)
+
+	local handles = {}
+	for _, bone in bones do
+		local b = st.byBone[bone]
+		if b and b.handle then
+			table.insert(handles, b.handle)
+		end
+	end
+
+	if typeof(target) == "Instance" or type(target) == "string" then
+		return handles[1]
+	end
+	return handles
+end
+
+function module.Detach(rig, boneOrName, keepHandle)
+	local bone = toBone(rig, boneOrName)
+	if not bone then
+		return false
+	end
+
+	local st = getState(rig)
+	local b = st.byBone[bone]
+
+	bone:SetAttribute(A.Handle, false)
+	CollectionService:RemoveTag(bone, CFG.Tag)
+
+	if st.written[bone] then
+		bone.Transform = CFrame.identity
+		st.written[bone] = nil
+	end
+	if b then
+		releasePinned(st, b)
+	end
+
+	if not keepHandle then
+		local handle = (b and b.handle) or indexHandles(rig)[bone]
+		if handle then
+			handle:Destroy()
+		end
+	end
+
+	st.bound = false
+	module.Bind(rig)
+	return true
+end
+
+-- ============================================================
+-- Управление хэндлом из кода
+-- ============================================================
+function module.GetHandle(rig, boneOrName)
+	local b = needBinding(rig, boneOrName)
+	return b and b.handle or nil
+end
+
+function module.GetHandles(rig)
+	local st = getState(rig)
+	if not st.bound then
+		module.Bind(rig)
+	end
+	local list = {}
+	for _, b in st.bindings do
+		if b.handle then
+			table.insert(list, { bone = b.bone, handle = b.handle })
+		end
+	end
+	return list
+end
+
+function module.GetHome(rig, boneOrName)
+	local b = needBinding(rig, boneOrName)
+	return b and homeOf(b) or nil
+end
+
+function module.SetHandleCFrame(rig, boneOrName, cf)
+	local b = needBinding(rig, boneOrName)
+	if b and b.handle then
+		b.handle.CFrame = cf
+		return true
+	end
+	return false
+end
+
+function module.SetOffset(rig, boneOrName, offset)
+	local b = needBinding(rig, boneOrName)
+	if b and b.handle then
+		b.handle.CFrame = homeOf(b) * offset
+		return true
+	end
+	return false
+end
+
+function module.GetOffset(rig, boneOrName)
+	local b = needBinding(rig, boneOrName)
+	if b and b.handle then
+		return homeOf(b):ToObjectSpace(b.handle.CFrame)
+	end
+	return nil
+end
+
+-- поставить хэндл так, чтобы кость пришла в мировой CFrame
+function module.SetTarget(rig, boneOrName, worldCFrame)
+	local b, st = needBinding(rig, boneOrName)
+	if b and b.handle then
+		b.handle.CFrame = deltaOf(st, b):Inverse() * worldCFrame
+		return true
+	end
+	return false
+end
+
+-- мировой CFrame, куда сейчас тянется кость
+function module.GetTarget(rig, boneOrName)
+	local b, st = needBinding(rig, boneOrName)
+	if b and b.handle then
+		return deltaOf(st, b) * b.handle.CFrame
+	end
+	return nil
+end
+
+function module.Reset(rig, boneOrName)
+	local b = needBinding(rig, boneOrName)
+	if b and b.handle then
+		b.handle.CFrame = homeOf(b)
+		return true
+	end
+	return false
+end
+
+function module.ResetAll(rig)
+	local st = getState(rig)
+	if not st.bound then
+		module.Bind(rig)
+	end
+	for _, b in st.bindings do
+		if b.handle then
+			b.handle.CFrame = homeOf(b)
+		end
+	end
+end
+
+local function setAttr(rig, boneOrName, attr, value)
+	local bone = toBone(rig, boneOrName)
+	if not bone then
+		warnOnce("кость не найдена: " .. tostring(boneOrName))
+		return false
+	end
+	bone:SetAttribute(attr, value)
+	return true
+end
+
+function module.SetWeight(rig, bone, weight)
+	return setAttr(rig, bone, A.Weight, math.clamp(weight, 0, 1))
+end
+
+function module.SetEnabled(rig, bone, enabled)
+	return setAttr(rig, bone, A.Enabled, enabled and true or false)
+end
+
+function module.SetRelativeTo(rig, bone, nameOrInstance)
+	local name = typeof(nameOrInstance) == "Instance" and nameOrInstance.Name or tostring(nameOrInstance)
+	return setAttr(rig, bone, A.RelativeTo, name)
+end
+
+function module.SetChannels(rig, bone, channels)
+	return setAttr(rig, bone, A.Channels, channels)
+end
+
+function module.SetPinChildren(rig, bone, pin)
+	return setAttr(rig, bone, A.PinChildren, pin and true or false)
+end
+
+function module.TweenOffset(rig, boneOrName, offset, duration, style, direction)
+	local b = needBinding(rig, boneOrName)
+	if not b or not b.handle then
+		return nil
+	end
+	local info = TweenInfo.new(
+		duration or 0.3,
+		style or Enum.EasingStyle.Quad,
+		direction or Enum.EasingDirection.Out
+	)
+	local tween = TweenService:Create(b.handle, info, { CFrame = homeOf(b) * offset })
+	tween:Play()
+	return tween
+end
+
+function module.FadeWeight(rig, boneOrName, to, duration)
+	local bone = toBone(rig, boneOrName)
+	if not bone then
+		return
+	end
+	local from = bone:GetAttribute(A.Weight)
+	from = type(from) == "number" and from or 1
+	duration = math.max(duration or 0.3, 0.001)
+
+	task.spawn(function()
+		local started = os.clock()
+		local alpha = 0
+		repeat
+			alpha = math.min((os.clock() - started) / duration, 1)
+			bone:SetAttribute(A.Weight, from + (to - from) * alpha)
+			RunService.Heartbeat:Wait()
+		until alpha >= 1 or not bone.Parent
+	end)
+end
+
+-- ============================================================
+-- Собственный цикл (для игры)
+-- ============================================================
+function module.Start(rig)
+	local st = getState(rig)
+	if st.driver then
+		return
+	end
+	local event = RunService:IsClient() and RunService.PreRender or RunService.Heartbeat
+	st.driver = event:Connect(function()
+		module.SolveRig(rig)
+	end)
+end
+
+function module.Stop(rig, keepPose)
+	local st = states[rig]
+	if st and st.driver then
+		st.driver:Disconnect()
+		st.driver = nil
+	end
+	if not keepPose then
+		module.Restore(rig)
+	end
+end
+
+-- ============================================================
+-- Диагностика
+-- ============================================================
+function module.Diagnose(rig)
+	local st = getState(rig)
+	if not st.bound then
+		module.Bind(rig)
+	end
+
+	local lines = { string.format("[IKBoneHandle %s] %s | bones: %d", module.Version, rig.Name, #st.bindings) }
+	for _, b in st.bindings do
+		local bone = b.bone
+		local offset = b.handle and homeOf(b):ToObjectSpace(b.handle.CFrame) or nil
+		table.insert(
+			lines,
+			string.format(
+				"  %s | rel=%s(%s) | ch=%s | w=%s | en=%s | pin=%s | handle=%s | offset=%.3f studs",
+				bone:GetFullName(),
+				readRelativeTo(bone),
+				b.frame and b.frame.kind or "?",
+				tostring(bone:GetAttribute(A.Channels) or "PR"),
+				tostring(bone:GetAttribute(A.Weight) or 1),
+				tostring(bone:GetAttribute(A.Enabled) ~= false),
+				tostring(bone:GetAttribute(A.PinChildren) == true),
+				b.handle and b.handle.Name or "NONE",
+				offset and offset.Position.Magnitude or 0
+			)
+		)
+	end
+	return table.concat(lines, "\n")
+end
+
+-- ============================================================
+-- Объект-обёртка: local ik = IKBoneHandle.new(rig)
+-- ============================================================
+local Controller = {}
+Controller.__index = Controller
+
+function module.new(rig)
+	return setmetatable({ Rig = rig }, Controller)
+end
+
+for _, name in {
+	"Bind", "Rescan", "Restore", "Start", "Stop", "Attach", "Detach", "GetHandle", "GetHandles",
+	"GetHome", "GetOffset", "SetOffset", "SetHandleCFrame", "SetTarget", "GetTarget", "Reset",
+	"ResetAll", "SetWeight", "SetEnabled", "SetRelativeTo", "SetChannels", "SetPinChildren",
+	"TweenOffset", "FadeWeight", "GetSample", "Diagnose",
+	} do
+	Controller[name] = function(self, ...)
+		return module[name](self.Rig, ...)
+	end
+end
+
+function Controller:Solve()
+	return module.SolveRig(self.Rig)
+end
+
+function Controller:Destroy()
+	module.Stop(self.Rig)
+end
+
+module.Attributes = A
+
+return module

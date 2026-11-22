@@ -683,6 +683,8 @@ local function findPartBySuffix(rigModel, partName)
 end
 local function ensureControl(rig, name, cframe, color, size, shape)
 	local IkModel 
+	local config = GetConfig(rig)
+
 	if rig:FindFirstChild("IK") then
 		IkModel=rig:FindFirstChild("IK")
 	else
@@ -698,18 +700,39 @@ local function ensureControl(rig, name, cframe, color, size, shape)
 		end
 		IkModel.PrimaryPart =IKRoot
 	end
-	local existing = IkModel:FindFirstChild(name)
-	if existing then
-		if not existing:IsA("BasePart") then
-			return nil, name .. " занято объектом " .. existing.ClassName
+	local forceparent
+	if IkModel:FindFirstChild(config.Base) and IkModel:FindFirstChild(config.Target) and   IkModel:FindFirstChild(config.LumbarControl) then
+		local parentName = config.IkStructure[name]
+		forceparent =  IkModel:FindFirstChild(parentName)
+	end
+	if forceparent then
+		local existing = forceparent:FindFirstChild(name)
+		if existing then
+			if not existing:IsA("BasePart") then
+				return nil, name .. " занято объектом " .. existing.ClassName
+			end
+			existing.Anchored = true
+			existing.CanCollide = false
+			existing.CanTouch = false
+			existing.CanQuery = false
+			existing.CastShadow = false
+			existing.Massless = true
+			return existing, false
 		end
-		existing.Anchored = true
-		existing.CanCollide = false
-		existing.CanTouch = false
-		existing.CanQuery = false
-		existing.CastShadow = false
-		existing.Massless = true
-		return existing, false
+	else
+		local existing = IkModel:FindFirstChild(name)
+		if existing then
+			if not existing:IsA("BasePart") then
+				return nil, name .. " занято объектом " .. existing.ClassName
+			end
+			existing.Anchored = true
+			existing.CanCollide = false
+			existing.CanTouch = false
+			existing.CanQuery = false
+			existing.CastShadow = false
+			existing.Massless = true
+			return existing, false
+		end
 	end
 
 	local part = Instance.new("Part")
@@ -727,7 +750,12 @@ local function ensureControl(rig, name, cframe, color, size, shape)
 	part.Massless = true
 	part.Locked = false
 	part.CFrame = cframe
-	part.Parent = IkModel
+	if forceparent then
+		part.Parent = forceparent
+	else
+		part.Parent = IkModel
+	end
+
 	addLabel(part)
 	if autopodviazka ==true then
 

@@ -1,44 +1,38 @@
 --!nonstrict
 --[[
-    Tools / IKToggle  1.5.0-roots
- 
-    Режим IK внутри MoonAnimator:
-      MoonAnimator ключует таргеты / поулы / RootControl (обычные BasePart),
-      плагин каждый кадр считает по ним позу корня и середины цепочки.
- 
-    Требуется Utils/BoneLegAdapter 2.1.0-roots.
- 
-    Кнопки:
-      Toggle IK         — создать контролы и включить/выключить live-IK
-      Select IK Parts   — выделить ВСЕ контролы (таргеты, поулы, корни)
-      Select IK Roots   — выделить только хэндлы корней (RightLegRootControl ...)
-      Reset Roots       — вернуть хэндлы корней в родное положение
-      Record IK        — писать ключи костей во время проигрывания Moon
-      Bake IK          — сохранить запись в KeyframeSequence
- 
-    Для bone-рига НЕ используются Utils/Rig, IkCalc, IkAutoSetup
-    и обращение rig["Left Leg"].
+    Tools / IKToggle  2.0.0-unified (Без Record IK / Bake IK)
+
+    Режим Live-IK внутри MoonAnimator:
+      Вся логика спины, DK, головы, ног и рук теперь объединённо работает
+      через Utils/BoneSpineAdapter.
+      Кнопки и функции Record IK / Bake IK полностью удалены.
+
+    Кнопки тулбара:
+      Toggle IK          — создать все контролы (с Motor6D по Config.IkStructure) и включить/выключить live-IK
+      Select IK Parts    — выделить ВСЕ контролы (спина, голова, DK, ноги, руки)
+      Select IK Roots    — выделить только хэндлы корней ног и рук (*RootControl)
+      Reset Roots        — вернуть хэндлы корней ног и рук в родное положение
+      Select Spine Parts — выделить контролы спины, DK и головы
+      Reset Spine        — вернуть контролы спины, DK и головы в родное положение
+      Add IK Handle      — подключить дополнительные детали / модели / кости через IKAttach
+      Tag IK Parts       — проставить атрибуты автоподключения IKAttach
+      Remove IK Handle   — удалить дополнительные хэндлы IKAttach
+      IK Diagnose        — диагностика состояния драйвера головы и подключений
 ]]
 
 local global = shared._IKRigGlobal
 local toolbar = global.toolbar
 local guiUtil = global.utils.Gui
-local Adapter = global.utils.BoneLegAdapter
 local SpineAdapter = global.utils.BoneSpineAdapter
 local Attach = global.utils.IKAttach
+local BoneHandle = global.utils.IKBoneHandle
 
-local BoneHandle = global.utils.IKBoneHandle 
 local RunService = game:GetService("RunService")
 local SelectionService = game:GetService("Selection")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
-print("[IK Toggle] 1.8.0-autoattach | attach=" .. tostring(Attach and Attach.Version or "MISSING")
-	.. " | adapter="
-	.. tostring(Adapter and Adapter.Version or "MISSING")
-	.. " | spine=" .. tostring(SpineAdapter and SpineAdapter.Version or "MISSING"))
-
-local RECORD_FPS = 30
-local RECORD_LIMIT = 30
+print("[IK Toggle] 2.0.0-unified | spine+limbs="
+	.. tostring(SpineAdapter and SpineAdapter.Version or "MISSING")
+	.. " | attach=" .. tostring(Attach and Attach.Version or "MISSING"))
 
 local GlobalFrame
 local LocalFrame
@@ -57,22 +51,15 @@ local state = {
 	render = nil,
 }
 
-local recorder = {
-	active = false,
-	samples = {},
-	startClock = 0,
-	lastSample = 0,
-}
-
 local ToolController = global.classes.PluginToolController.new(toolbar, {
 	Name = "Toggle IK",
-	Description = "Live bone IK для IK-контролов внутри MoonAnimator",
+	Description = "Live bone IK (Спина + Ноги + Руки) внутри MoonAnimator",
 	Icon = "",
 })
 
 local selectButton = toolbar:CreateButton(
 	"Select IK Parts",
-	"Выделить таргеты ног для добавления в MoonAnimator",
+	"Выделить все контролы IK (спина, ноги, руки) для MoonAnimator",
 	""
 )
 
@@ -84,19 +71,19 @@ local selectRootsButton = toolbar:CreateButton(
 
 local resetRootsButton = toolbar:CreateButton(
 	"Reset Roots",
-	"Вернуть хэндлы корней в родное положение",
+	"Вернуть хэндлы корней ног и рук в родное положение",
 	""
 )
 
 local selectSpineButton = toolbar:CreateButton(
 	"Select Spine Parts",
-	"Выделить контролы спины и головы (SpineBase, SpineLumbar, SpineTarget, HeadControl)",
+	"Выделить контролы спины, DK и головы (SpineBase, SpineLumbar, SpineTarget, HeadControl)",
 	""
 )
 
 local resetSpineButton = toolbar:CreateButton(
 	"Reset Spine",
-	"Вернуть контролы спины и головы в родное положение",
+	"Вернуть контролы спины, DK и головы в родное положение",
 	""
 )
 
@@ -108,7 +95,7 @@ local addHandleButton = toolbar:CreateButton(
 
 local tagButton = toolbar:CreateButton(
 	"Tag IK Parts",
-	"Проставить выделенным объектам атрибуты IKAttach / IKFollowBone / IKMode — при Toggle IK они подключатся автоматически",
+	"Проставить выделенным объектам атрибуты IKAttach / IKFollowBone / IKMode",
 	""
 )
 
@@ -120,51 +107,32 @@ local removeHandleButton = toolbar:CreateButton(
 
 local diagnoseButton = toolbar:CreateButton(
 	"IK Diagnose",
-	"Вывести в Output состояние головы и всех подключений (Motor6D Active, разорванные joint'ы, режим)",
-	""
-)
-
-local recordButton = toolbar:CreateButton(
-	"Record IK",
-	"Писать позы костей во время проигрывания анимации",
-	""
-)
-
-local bakeButton = toolbar:CreateButton(
-	"Bake IK",
-	"Сохранить записанные позы в KeyframeSequence",
+	"Вывести в Output состояние головы и всех подключений",
 	""
 )
 
 -- ============================================================
--- MoonAnimator: только диагностика, его данные не меняем
+-- Выбор рига (не путает служебную модель rig.IK с самим ригом)
 -- ============================================================
-task.spawn(function()
-	for _ = 1, 24 do
-		local moon = _G.MoonGlobal
-		if moon and moon.ready then
-			print("[IK Toggle] MoonAnimator обнаружен, версия " .. tostring(moon.ver))
-			print("[IK Toggle] добавляй в Moon только таргеты ног, кости не добавляй.")
-			return
-		end
-		task.wait(0.5)
-	end
+local function isIkModel(model)
+	return model.Name == "IK" and model.Parent ~= nil and model.Parent:IsA("Model")
+end
 
-	print("[IK Toggle] MoonAnimator не обнаружен. Плагин всё равно работает.")
-end)
-
--- ============================================================
--- Выбор рига
--- ============================================================
 local function getRig()
 	for _, item in SelectionService:Get() do
-		if item:IsA("Model")  then
+		if item:IsA("Model") then
+			if isIkModel(item) then
+				return item.Parent
+			end
 			return item
 		end
 
 		local ancestor = item:FindFirstAncestorOfClass("Model")
 		while ancestor do
-			if ancestor:FindFirstChildOfClass("Humanoid") then
+			if isIkModel(ancestor) then
+				return ancestor.Parent
+			end
+			if ancestor:FindFirstChild("Config") or ancestor:FindFirstChildOfClass("Humanoid") then
 				return ancestor
 			end
 			ancestor = ancestor:FindFirstAncestorOfClass("Model")
@@ -176,7 +144,7 @@ local function getRig()
 	end
 
 	local fallback = workspace:FindFirstChild("Rig")
-	if fallback and fallback:IsA("Model") and fallback:FindFirstChildOfClass("Humanoid") then
+	if fallback and fallback:IsA("Model") then
 		return fallback
 	end
 
@@ -184,7 +152,7 @@ local function getRig()
 end
 
 -- ============================================================
--- Статус
+-- Статус GUI
 -- ============================================================
 local function updateFrames()
 	if GlobalFrame then
@@ -220,385 +188,31 @@ local function setToggleActive(active)
 end
 
 -- ============================================================
--- Порядок решения: спина+голова -> ноги/руки -> подключённые объекты
--- (подключённые решаются последними, чтобы следовать за уже посчитанными костями)
+-- Порядок решения в каждом кадре:
+-- 1. SpineAdapter.SolveRig(rig) -> Спина -> DK -> Голова -> Ноги и Руки
+-- 2. Attach.SolveRig(rig)       -> дополнительные объекты (_IKHandle)
+-- 3. BoneHandle.SolveRig(rig)   -> отдельные кости (_BoneHandle)
 -- ============================================================
-local addMotorPose, addBonePose
-
 local function solveAll(rig)
 	if SpineAdapter then
 		SpineAdapter.SolveRig(rig)
 	end
-	Adapter.SolveRig(rig)
 	if Attach then
 		Attach.SolveRig(rig)
 	end
-	if BoneHandle then                                  -- НОВОЕ
+	if BoneHandle then
 		BoneHandle.SolveRig(rig)
 	end
 end
 
--- ============================================================
--- Запись поз костей
--- ============================================================
-local function cframesDiffer(a, b)
-	if not a or not b then
-		return true
-	end
-
-	local ac = { a:GetComponents() }
-	local bc = { b:GetComponents() }
-
-	for index = 1, 12 do
-		if math.abs(ac[index] - bc[index]) > 0.0005 then
-			return true
-		end
-	end
-
-	return false
-end
-
-local function samplesDiffer(a, b)
-	if not a or not b then
-		return true
-	end
-
-	for name, value in a do
-		if cframesDiffer(value, b[name]) then
-			return true
-		end
-	end
-
-	return false
-end
-
--- Сэмпл конечностей + спины + головы
-local function getFullSample(rig)
-	local sample = Adapter.GetSample(rig)
-
-	if SpineAdapter then
-		for name, value in SpineAdapter.GetSample(rig) do
-			sample[name] = value
-		end
-	end
-
-	if Attach then
-		for name, value in Attach.GetSample(rig) do
-			sample[name] = value
-		end
-	end
-	if BoneHandle then                                  -- НОВОЕ
-		for name, value in BoneHandle.GetSample(rig) do
-			sample[name] = value
-		end
-	end
-
-	return sample
-end
-
-local function recordSample(rig)
-	if not recorder.active then
-		return
-	end
-
-	local elapsed = os.clock() - recorder.startClock
-
-	if elapsed >= RECORD_LIMIT then
-		recorder.active = false
-		recordButton:SetActive(false)
-		warn("[IK Toggle] лимит записи " .. RECORD_LIMIT .. " сек")
-		return
-	end
-
-	if elapsed - recorder.lastSample < (1 / RECORD_FPS) - 0.0001 then
-		return
-	end
-
-	recorder.lastSample = elapsed
-
-	table.insert(recorder.samples, {
-		time = elapsed,
-		bones = getFullSample(rig),
-	})
-end
-
-local function startRecording()
-	if not state.active or not state.rig then
-		warn("[IK Toggle] сначала включи Toggle IK")
-		return
-	end
-
-	solveAll(state.rig)
-
-	recorder.active = true
-	recorder.startClock = os.clock()
-	recorder.lastSample = 0
-	recorder.samples = {
-		{
-			time = 0,
-			bones = getFullSample(state.rig),
-		},
-	}
-
-	recordButton:SetActive(true)
-
-	print("[IK Toggle] запись началась.")
-	print("  Теперь нажми Play в MoonAnimator и проиграй анимацию таргетов.")
-	print("  После проигрывания нажми Record IK ещё раз и Bake IK.")
-end
-
-local function stopRecording()
-	if not recorder.active then
-		return
-	end
-
-	recorder.active = false
-	recordButton:SetActive(false)
-
-	print("[IK Toggle] запись остановлена. Сэмплов: " .. #recorder.samples)
-end
-
--- ============================================================
--- Bake
--- ============================================================
--- имена цепочки Part0 -> ... -> Part1 по иерархии Motor6D (от корня рига, без самого корня)
-local function motorChainNames(rig, motor, rootName)
-	local names = { motor.Part1.Name }
-	local current = motor.Part0
-	local guard = 0
-
-	while current and guard < 32 do
-		guard += 1
-
-		if current.Name == rootName then
-			return names
-		end
-
-		table.insert(names, 1, current.Name)
-
-		local parentMotor = nil
-		for _, descendant in rig:GetDescendants() do
-			if descendant:IsA("Motor6D") and descendant.Part1 == current then
-				parentMotor = descendant
-				break
-			end
-		end
-
-		if not parentMotor then
-			break
-		end
-		current = parentMotor.Part0
-	end
-
-	-- цепочка до корня не найдена
-	return { motor.Part1.Name }
-end
-
-local function structuralPose(parent, poses, name)
-	local pose = poses[name]
-	if not pose then
-		pose = Instance.new("Pose")
-		pose.Name = name
-		pose.Weight = 0
-		pose.CFrame = CFrame.new()
-		pose.Parent = parent
-		poses[name] = pose
-	end
-	return pose
-end
-
-local motorChainCache = {}
-
-addMotorPose = function(rootPose, poses, motor, value)
-	if not motor.Part0 or not motor.Part1 then
-		return
-	end
-
-	local names = motorChainCache[motor]
-	if not names then
-		names = motorChainNames(state.rig, motor, rootPose.Name)
-		motorChainCache[motor] = names
-	end
-
-	local parent = rootPose
-	for index = 1, #names - 1 do
-		parent = structuralPose(parent, poses, names[index])
-	end
-
-	local name = names[#names]
-	local pose = poses[name]
-	if not pose then
-		pose = Instance.new("Pose")
-		pose.Name = name
-		pose.Parent = parent
-		poses[name] = pose
-	end
-	pose.Weight = 1
-	pose.CFrame = value
-end
-
-addBonePose = function(rootPose, poses, bone, value)
-	local names = {}
-	local current = bone.Parent
-	while current and current:IsA("Bone") do
-		table.insert(names, 1, current.Name)
-		current = current.Parent
-	end
-
-	local parent = rootPose
-	for _, name in names do
-		parent = structuralPose(parent, poses, name)
-	end
-
-	local pose = Instance.new("Pose")
-	pose.Name = bone.Name
-	pose.Weight = 1
-	pose.CFrame = value
-	pose.Parent = parent
-	poses[bone.Name] = pose
-end
-
-local function bakeRecording()
-	stopRecording()
-
-	if #recorder.samples < 2 then
-		warn("[IK Toggle] запись пустая: Toggle IK -> Record IK -> Play в Moon -> Record IK -> Bake IK")
-		return
-	end
-
-	if not state.rig or not state.rig.Parent then
-		warn("[IK Toggle] риг не найден")
-		return
-	end
-
-	local sides = Adapter.GetSides(state.rig)
-	if #sides == 0 then
-		warn("[IK Toggle] адаптер не нашёл ноги")
-		return
-	end
-
-	local sequence = Instance.new("KeyframeSequence")
-	sequence.Name = "BoneIK_" .. state.rig.Name
-		.. "_" .. tostring(math.floor(os.clock() * 1000))
-	sequence.Loop = false
-	sequence.Priority = Enum.AnimationPriority.Action
-
-	local previous = nil
-	local keysAdded = 0
-
-	for index, sample in recorder.samples do
-		local isLast = index == #recorder.samples
-		local differs = previous == nil or samplesDiffer(previous, sample.bones)
-
-		if differs or isLast then
-			local keyframe = Instance.new("Keyframe")
-			keyframe.Time = sample.time
-
-			local rootPose = Instance.new("Pose")
-			rootPose.Name = "HumanoidRootPart"
-			rootPose.Weight = 1
-			rootPose.CFrame = CFrame.new()
-			rootPose.Parent = keyframe
-
-			for _, side in sides do
-				local thighPose = Instance.new("Pose")
-				thighPose.Name = side.Thigh.Name
-				thighPose.Weight = 1
-				thighPose.CFrame = sample.bones[side.Thigh.Name] or CFrame.new()
-				thighPose.Parent = rootPose
-
-				local kneePose = Instance.new("Pose")
-				kneePose.Name = side.Knee.Name
-				kneePose.Weight = 1
-				kneePose.CFrame = sample.bones[side.Knee.Name] or CFrame.new()
-				kneePose.Parent = thighPose
-			end
-
-			-- Спина: цепочка TorsoBoneRoot -> ... -> TorsoBoneNeck (вложенные позы)
-			local poses = {}
-
-			if SpineAdapter then
-				local parentPose = rootPose
-
-				for _, bone in SpineAdapter.GetBones(state.rig) do
-					local bonePose = Instance.new("Pose")
-					bonePose.Name = bone.Name
-					bonePose.Weight = 1
-					bonePose.CFrame = sample.bones[bone.Name] or CFrame.new()
-					bonePose.Parent = parentPose
-					poses[bone.Name] = bonePose
-					parentPose = bonePose
-				end
-
-				-- Голова: поза OffsetPart (Motor6D.Transform).
-				-- Pose должна лежать в иерархии Motor6D (Part0 -> Part1), а не прямо под корнем.
-				local headMotor = SpineAdapter.GetHeadMotor(state.rig)
-				if headMotor and sample.bones["__HeadMotor"] then
-					addMotorPose(rootPose, poses, headMotor, sample.bones["__HeadMotor"])
-				end
-			end
-
-			-- Подключённые объекты (Add IK Handle): кости и Motor6D
-			if Attach then
-				for _, info in Attach.GetPoseInfo(state.rig) do
-					local value = sample.bones[info.Key]
-					if value then
-						if info.Kind == "Motor" then
-							addMotorPose(rootPose, poses, info.Motor, value)
-						elseif info.Kind == "Bone" and not poses[info.Bone.Name] then
-							addBonePose(rootPose, poses, info.Bone, value)
-						end
-					end
-				end
-			end
-
-			keyframe.Parent = sequence
-			keysAdded += 1
-		end
-
-		previous = sample.bones
-	end
-
-	local folder = ReplicatedStorage:FindFirstChild("BoneIK_Recordings")
-	if not folder then
-		folder = Instance.new("Folder")
-		folder.Name = "BoneIK_Recordings"
-		folder.Parent = ReplicatedStorage
-	end
-
-	sequence.Parent = folder
-
-	pcall(function()
-		SelectionService:Set({ sequence })
-	end)
-
-	print("==============================================")
-	print("[IK Toggle] сохранено: " .. sequence:GetFullName())
-	print(string.format(
-		"  ключей: %d, длительность: %.2f сек",
-		keysAdded,
-		recorder.samples[#recorder.samples].time
-		))
-	print("  Импорт в MoonAnimator как вторая анимация:")
-	print("  Save to Roblox -> Animation ID -> Moon Import -> Animation ID.")
-	print("==============================================")
-end
-
--- ============================================================
--- Live IK: PreRender + Heartbeat
--- ============================================================
 local function tickSolve()
 	if not state.active then
 		return
 	end
-
 	if not state.rig or not state.rig.Parent then
 		return
 	end
-
-	-- Сначала спина и голова (считают дельты), потом ноги/руки, потом подключённые объекты
 	solveAll(state.rig)
-	recordSample(state.rig)
 end
 
 local function connectSolvers()
@@ -615,8 +229,7 @@ local function connectSolvers()
 		end)
 	end
 
-	print("[IK Toggle] solvers: Heartbeat"
-		.. (state.render and " + PreRender/RenderStepped" or ""))
+	print("[IK Toggle] solvers: Heartbeat" .. (state.render and " + PreRender/RenderStepped" or ""))
 end
 
 local function disconnectSolvers()
@@ -624,7 +237,6 @@ local function disconnectSolvers()
 		state.heartbeat:Disconnect()
 		state.heartbeat = nil
 	end
-
 	if state.render then
 		state.render:Disconnect()
 		state.render = nil
@@ -632,19 +244,20 @@ local function disconnectSolvers()
 end
 
 -- ============================================================
--- IK вкл/выкл
+-- Включение и выключение IK
 -- ============================================================
 local function stopIK(restore)
 	disconnectSolvers()
-	stopRecording()
 
 	if restore ~= false and state.rig and state.rig.Parent then
-		pcall(Adapter.Restore, state.rig)
 		if SpineAdapter then
 			pcall(SpineAdapter.Restore, state.rig)
 		end
 		if Attach then
 			pcall(Attach.Restore, state.rig)
+		end
+		if BoneHandle then
+			pcall(BoneHandle.Restore, state.rig)
 		end
 	end
 
@@ -656,59 +269,38 @@ end
 local function startIK(rig)
 	stopIK(true)
 
-	local ok, message = Adapter.EnsureControls(rig)
+	if not SpineAdapter then
+		warn("[IK Toggle] Utils/BoneSpineAdapter не загружен!")
+		return false
+	end
 
+	-- Единый вызов создаёт ВСЕ контролы (спина, DK, голова, ноги, руки)
+	-- и привязывает их через Motor6D по Config.IkStructure
+	local ok, message = SpineAdapter.EnsureControls(rig)
 	if not ok then
 		warn("[IK Toggle] " .. tostring(message))
 		return false
 	end
 
-	Adapter.Bind(rig)
+	SpineAdapter.Bind(rig)
 
-	-- Спина + OffsetPart головы (необязательно: если костей нет, работает как раньше)
-	if SpineAdapter then
-		local spineOk, spineMessage = SpineAdapter.EnsureControls(rig)
-		if not spineOk then
-			warn("[IK Toggle] спина отключена: " .. tostring(spineMessage))
-		end
-	end
-
-	local sides = Adapter.GetSides(rig)
-	if #sides == 0 then
-		warn("[IK Toggle] адаптер не нашёл ноги")
-		return false
-	end
-
-	-- Подключённые объекты (хэндлы <Имя>_IKHandle)
+	-- Автоподключение дополнительных объектов с атрибутами IKAttach
 	if Attach then
-		-- Автоподключение: цели с атрибутами IKAttach / IKFollowBone / IKMode получают хэндлы сами
 		if Attach.AutoAttach then
 			local autoOk, autoCreated, autoMessages = pcall(Attach.AutoAttach, rig)
-
 			if not autoOk then
 				warn("[IK Toggle] автоподключение: " .. tostring(autoCreated))
 			else
-				for _, message in autoMessages or {} do
-					warn("[IK Toggle] автоподключение пропустило: " .. message)
-				end
-
-				if autoCreated and #autoCreated > 0 then
-					print("[IK Toggle] автоподключено по атрибутам: " .. #autoCreated)
-					for _, handle in autoCreated do
-						local value = handle:FindFirstChild("IKTarget")
-						print(string.format(
-							"  %s  ->  %s  (FollowBone=%s, Mode=%s)",
-							handle.Name,
-							value and value.Value and value.Value:GetFullName() or "?",
-							tostring(handle:GetAttribute("FollowBone") ~= "" and handle:GetAttribute("FollowBone") or "-"),
-							tostring(handle:GetAttribute("Mode"))
-							))
-					end
+				for _, msg in autoMessages or {} do
+					warn("[IK Toggle] автоподключение пропустило: " .. msg)
 				end
 			end
 		end
-
 		Attach.Rebind(rig)
+	end
+
+	if BoneHandle and BoneHandle.Bind then
+		pcall(BoneHandle.Bind, rig)
 	end
 
 	state.rig = rig
@@ -716,36 +308,18 @@ local function startIK(rig)
 
 	solveAll(rig)
 	connectSolvers()
-
 	updateFrames()
 	setToggleActive(true)
 
-	print("[IK Toggle] live IK включён: " .. rig:GetFullName())
-
-	for _, side in sides do
-		print(string.format(
-			"  %s / %s -> %s",
-			side.Thigh.Name,
-			side.Knee.Name,
-			side.Target and side.Target.Name or "MISSING"
-			))
-	end
-
-	print("  Управление: двигай таргеты, поулы и *RootControl в MoonAnimator.")
-	print("  Корни: RightLegRootControl / LeftLegRootControl / RightArmRootControl / LeftArmRootControl.")
-	print("  Спина: SpineBaseControl (бёдра), SpineLumbarControl (поясница), SpineTarget (шея), HeadControl (OffsetPart).")
-	print("  Ноги считаются от TorsoBoneRoot, руки — от TorsoBone.003.")
-	print("  Кости в Moon не добавляй, иначе Moon перезапишет IK.")
-
+	print("[IK Toggle] Live IK включён для рига: " .. rig:GetFullName())
 	return true
 end
 
 -- ============================================================
--- Выделение таргетов для MoonAnimator
+-- Выделение и сброс контролов
 -- ============================================================
 local function selectIkParts()
-	if not Adapter then
-		warn("[IK Toggle] Utils/BoneLegAdapter не загружен")
+	if not SpineAdapter then
 		return
 	end
 
@@ -756,21 +330,12 @@ local function selectIkParts()
 	end
 
 	if not state.active then
-		local ok = startIK(rig)
-		if not ok then
+		if not startIK(rig) then
 			return
 		end
 	end
 
-	-- таргеты + поулы + RootControl для всех цепочек (ноги и руки)
-	local targets = Adapter.GetTargets(rig)
-
-	if SpineAdapter then
-		for _, part in SpineAdapter.GetTargets(rig) do
-			table.insert(targets, part)
-		end
-	end
-
+	local targets = SpineAdapter.GetTargets(rig)
 	if Attach then
 		for _, part in Attach.GetTargets(rig) do
 			table.insert(targets, part)
@@ -778,32 +343,19 @@ local function selectIkParts()
 	end
 
 	if #targets == 0 then
-		warn("[IK Toggle] таргеты не созданы")
+		warn("[IK Toggle] контролы не найдены")
 		return
 	end
 
 	SelectionService:Set(targets)
-
-	print("==============================================")
-	print("[IK Toggle] выделены таргеты IK:")
-	for _, part in targets do
-		print("  " .. part:GetFullName())
-	end
-	print("")
-	print("  Дальше в MoonAnimator:")
-	print("  1. Нажми Add Item / 9 и добавь все выделенные контролы.")
-	print("  2. У каждого появится CFrame-трек.")
-	print("  3. Двигай таргеты, поулы и *RootControl, ставь ключи (+).")
-	print("     *RootControl двигает корень кости (RightBoneRoot и т.д.).")
-	print("  4. Кости и сам Rig в Moon не добавляй.")
-	print("  5. Во время Play плагин сам держит IK-позу.")
-	print("==============================================")
+	print("[IK Toggle] Выделено контролов IK: " .. #targets)
 end
 
--- ============================================================
--- Корни: выделить / сбросить
--- ============================================================
 local function selectRootControls()
+	if not SpineAdapter then
+		return
+	end
+
 	local rig = getRig()
 	if not rig then
 		warn("[IK Toggle] выдели риг")
@@ -816,27 +368,31 @@ local function selectRootControls()
 		end
 	end
 
-	local roots = Adapter.GetRootControls(rig)
+	local roots = SpineAdapter.GetRootControls(rig)
 	if #roots == 0 then
-		warn("[IK Toggle] RootControl не найдены (проверь Config.RootControlsEnabled)")
+		warn("[IK Toggle] RootControl не найдены")
 		return
 	end
 
 	SelectionService:Set(roots)
-
-	print("[IK Toggle] выделены хэндлы корней:")
-	for _, part in roots do
-		print("  " .. part:GetFullName())
-	end
-	print("  Двигай их Move-тулом или добавь в MoonAnimator и ставь ключи.")
+	print("[IK Toggle] Выделено хэндлов корней: " .. #roots)
 end
 
--- ============================================================
--- Спина и голова: выделить / сбросить
--- ============================================================
+local function resetRootControls()
+	if not SpineAdapter then
+		return
+	end
+	local rig = getRig()
+	if not rig then
+		warn("[IK Toggle] выдели риг")
+		return
+	end
+	local count = SpineAdapter.ResetRootControls(rig)
+	print("[IK Toggle] Хэндлов корней сброшено: " .. tostring(count))
+end
+
 local function selectSpineControls()
 	if not SpineAdapter then
-		warn("[IK Toggle] Utils/BoneSpineAdapter не загружен")
 		return
 	end
 
@@ -852,19 +408,14 @@ local function selectSpineControls()
 		end
 	end
 
-	local parts = SpineAdapter.GetTargets(rig)
+	local parts = SpineAdapter.GetSpineTargets(rig)
 	if #parts == 0 then
-		warn("[IK Toggle] контролы спины не найдены (проверь имена костей в BoneSpineAdapter.Config)")
+		warn("[IK Toggle] контролы спины не найдены")
 		return
 	end
 
 	SelectionService:Set(parts)
-
-	print("[IK Toggle] выделены контролы спины/головы:")
-	for _, part in parts do
-		print("  " .. part:GetFullName())
-	end
-	print("  SpineBaseControl — бёдра, SpineLumbarControl — поясница, SpineTarget — шея, HeadControl — OffsetPart.")
+	print("[IK Toggle] Выделено контролов спины/головы/DK: " .. #parts)
 end
 
 local function resetSpineControls()
@@ -882,32 +433,21 @@ local function resetSpineControls()
 	if Attach then
 		count += Attach.ResetControls(rig)
 	end
-	print("[IK Toggle] контролов спины/головы/подключённых сброшено: " .. tostring(count))
-end
-
-local function resetRootControls()
-	local rig = getRig()
-	if not rig then
-		warn("[IK Toggle] выдели риг")
-		return
-	end
-
-	local count = Adapter.ResetRootControls(rig)
-	print("[IK Toggle] хэндлов корней сброшено: " .. tostring(count))
+	print("[IK Toggle] Контролов сброшено: " .. tostring(count))
 end
 
 -- ============================================================
--- Подключение чего угодно к IK
+-- Дополнительные хэндлы (Utils/IKAttach)
 -- ============================================================
 local function addHandles()
 	if not Attach then
-		warn("[IK Toggle] Utils/IKAttach не загружен — добавь модуль IKAttach в папку Utils")
+		warn("[IK Toggle] Utils/IKAttach не загружен")
 		return
 	end
 
 	local rig = getRig()
 	if not rig then
-		warn("[IK Toggle] выдели объекты внутри рига (Model с Humanoid)")
+		warn("[IK Toggle] выдели объекты внутри рига")
 		return
 	end
 
@@ -919,7 +459,7 @@ local function addHandles()
 	end
 
 	if #items == 0 then
-		warn("[IK Toggle] выдели детали / модели / кости рига, которые хочешь подключить к IK")
+		warn("[IK Toggle] выдели детали / модели / кости рига для подключения")
 		return
 	end
 
@@ -930,38 +470,24 @@ local function addHandles()
 	end
 
 	local created, messages = Attach.Add(rig, items)
-
 	for _, message in messages do
 		warn("[IK Toggle] пропущено: " .. message)
 	end
-
-	if #created == 0 then
-		return
+	if #created > 0 then
+		SelectionService:Set(created)
+		print("[IK Toggle] Подключено к IK: " .. #created)
 	end
-
-	SelectionService:Set(created)
-
-	print("==============================================")
-	print("[IK Toggle] подключено к IK: " .. #created)
-	for _, handle in created do
-		local value = handle:FindFirstChild("IKTarget")
-		print("  " .. handle.Name .. "  ->  " .. (value and value.Value and value.Value:GetFullName() or "?"))
-	end
-	print("  Двигай хэндлы или добавь их в MoonAnimator (Add Item / 9).")
-	print("  Атрибуты хэндла: FollowBone (за какой костью следовать), Mode (Auto/Motor/Direct), Enabled.")
-	print("==============================================")
 end
 
--- Заранее проставить атрибуты автоподключения (подключится при Toggle IK)
 local function tagParts()
 	if not Attach or not Attach.Tag then
-		warn("[IK Toggle] Utils/IKAttach 1.1.0 не загружен — обнови модуль IKAttach")
+		warn("[IK Toggle] Utils/IKAttach не поддерживает Tag")
 		return
 	end
 
 	local rig = getRig()
 	if not rig then
-		warn("[IK Toggle] выдели объекты внутри рига (Model с Humanoid)")
+		warn("[IK Toggle] выдели объекты внутри рига")
 		return
 	end
 
@@ -973,47 +499,30 @@ local function tagParts()
 	end
 
 	if #items == 0 then
-		warn("[IK Toggle] выдели детали / модели / кости рига, которые должны подключаться при Toggle IK")
+		warn("[IK Toggle] выдели детали / модели / кости рига")
 		return
 	end
 
 	local tagged, messages = Attach.Tag(rig, items)
-
 	for _, message in messages do
 		warn("[IK Toggle] пропущено: " .. message)
 	end
-
-	if #tagged == 0 then
-		return
+	if #tagged > 0 then
+		print("[IK Toggle] Помечено для автоподключения: " .. #tagged)
 	end
-
-	print("==============================================")
-	print("[IK Toggle] помечено для автоподключения: " .. #tagged)
-	for _, item in tagged do
-		print("  " .. item:GetFullName())
-	end
-	print("  Атрибуты на каждом объекте (Properties -> Attributes):")
-	print("    IKAttach (bool)      — true = подключить при Toggle IK, false = не подключать")
-	print("    IKFollowBone (string) — имя кости, за которой следовать (например TorsoBoneNeck)")
-	print("    IKMode (string)      — Auto | Motor | Direct")
-	print("  Теперь просто нажми Toggle IK — хэндлы создадутся и подключатся сами.")
-	print("==============================================")
 end
 
 local function removeHandles()
 	if not Attach then
 		return
 	end
-
 	local rig = getRig()
 	if not rig then
 		warn("[IK Toggle] выдели хэндл или подключённый объект")
 		return
 	end
-
-	local items = SelectionService:Get()
-	local count = Attach.Remove(rig, items)
-	print("[IK Toggle] хэндлов удалено: " .. tostring(count))
+	local count = Attach.Remove(rig, SelectionService:Get())
+	print("[IK Toggle] Хэндлов удалено: " .. tostring(count))
 end
 
 local function diagnose()
@@ -1031,10 +540,10 @@ local function diagnose()
 		if driver then
 			print("  [Голова]")
 			for _, line in driver:Describe() do
-				print("  " .. line)
+				print("    " .. line)
 			end
 		else
-			print("  [Голова] драйвер не создан (нет OffsetPart / IKAttach / ещё не нажат Toggle IK)")
+			print("  [Голова] драйвер не создан")
 		end
 	end
 
@@ -1046,98 +555,51 @@ local function diagnose()
 end
 
 -- ============================================================
--- Кнопки
+-- Привязка кнопок тулбара
 -- ============================================================
 ToolController:BindToolButton(function()
-	if not Adapter then
-		warn("[IK Toggle] Utils/BoneLegAdapter не загружен")
+	if not SpineAdapter then
+		warn("[IK Toggle] Utils/BoneSpineAdapter не загружен")
 		return false
 	end
 
 	local rig = getRig()
-
 	if not rig then
-		warn("[IK Toggle] выдели риг в Explorer (Model с Humanoid)")
+		warn("[IK Toggle] выдели риг в Explorer")
 		return false
 	end
 
 	if state.active and state.rig == rig then
 		stopIK(true)
-		print("[IK Toggle] IK выключен, bind-поза восстановлена")
+		print("[IK Toggle] IK выключен, поза восстановлена")
 		return false
 	end
 
 	return startIK(rig)
 end, false)
 
-selectButton.Click:Connect(function()
-	selectIkParts()
-end)
-
-selectRootsButton.Click:Connect(function()
-	selectRootControls()
-end)
-
-resetRootsButton.Click:Connect(function()
-	resetRootControls()
-end)
-
-selectSpineButton.Click:Connect(function()
-	selectSpineControls()
-end)
-
-resetSpineButton.Click:Connect(function()
-	resetSpineControls()
-end)
-
-addHandleButton.Click:Connect(function()
-	addHandles()
-end)
-
-tagButton.Click:Connect(function()
-	tagParts()
-end)
-
-removeHandleButton.Click:Connect(function()
-	removeHandles()
-end)
-
-diagnoseButton.Click:Connect(function()
-	diagnose()
-end)
-
-recordButton.Click:Connect(function()
-	if not Adapter then
-		return
-	end
-
-	if recorder.active then
-		stopRecording()
-	else
-		startRecording()
-	end
-end)
-
-bakeButton.Click:Connect(function()
-	if not Adapter then
-		return
-	end
-
-	bakeRecording()
-end)
+selectButton.Click:Connect(selectIkParts)
+selectRootsButton.Click:Connect(selectRootControls)
+resetRootsButton.Click:Connect(resetRootControls)
+selectSpineButton.Click:Connect(selectSpineControls)
+resetSpineButton.Click:Connect(resetSpineControls)
+addHandleButton.Click:Connect(addHandles)
+tagButton.Click:Connect(tagParts)
+removeHandleButton.Click:Connect(removeHandles)
+diagnoseButton.Click:Connect(diagnose)
 
 ToolController:RegisterEvent(SelectionService.SelectionChanged, function()
 	updateFrames()
 end)
 
 ToolController:BindToUnload(function()
-	-- при выгрузке плагина возвращаем joint'ы и позы на место
 	pcall(stopIK, true)
 	GlobalFrame = nil
 	LocalFrame = nil
-	Adapter = nil
+	SpineAdapter = nil
+	Attach = nil
+	BoneHandle = nil
 	state = nil
-	recorder = nil
 	ToolController = nil
 end)
 

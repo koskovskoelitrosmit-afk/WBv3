@@ -1,11 +1,20 @@
 --!nonstrict
 --[[
-    Tools / IKToggle  2.0.0-unified (Без Record IK / Bake IK)
+    Tools / IKToggle  3.0.0-unified (Без Record IK / Bake IK)
 
     Режим Live-IK внутри MoonAnimator:
       Вся логика спины, DK, головы, ног и рук теперь объединённо работает
       через Utils/BoneSpineAdapter.
       Кнопки и функции Record IK / Bake IK полностью удалены.
+
+    ОДНА УНИВЕРСАЛЬНАЯ КНОПКА «Toggle IK» (раньше были отдельные «Toggle IK» и «Toggle Multi»):
+      • Выделено несколько ригов (или несколько моделей/потомков ригов) — включает/выключает
+        IK СРАЗУ НА ВСЕХ них (multi-режим).
+      • Выделен один риг — включает/выключает IK на нём (single-режим).
+      • Ничего не выделено — действует на ВСЕ риги сцены (модели с Humanoid либо с Config
+        в workspace): если хоть один не активен — включаются все, если все активны — выключаются все.
+      Решение (solve) идёт по ВСЕМ активным ригам из одного Heartbeat/PreRender-подключения,
+      список активных хранится в shared._IKRigGlobal.state.activeRigs.
 
     Кнопки тулбара:
       Toggle IK          — создать все контролы (с Motor6D по Config.IkStructure) и включить/выключить live-IK
@@ -30,7 +39,7 @@ local BoneHandle = global.utils.IKBoneHandle
 local RunService = game:GetService("RunService")
 local SelectionService = game:GetService("Selection")
 
-print("[IK Toggle] 2.0.0-unified | spine+limbs="
+print("[IK Toggle] 3.0.0-unified | spine+limbs="
 	.. tostring(SpineAdapter and SpineAdapter.Version or "MISSING")
 	.. " | attach=" .. tostring(Attach and Attach.Version or "MISSING"))
 
@@ -44,12 +53,45 @@ pcall(function()
 	LocalFrame = guiUtil.GetFrame("LocalStatus")
 end)
 
+local globalState = global.state or {}
+global.state = globalState
+-- Набор активных ригов (rig -> true) хранится в общем состоянии плагина,
+-- чтобы кнопка видела и single- и multi-режимы одинаково
+if type(globalState.activeRigs) ~= "table" then
+	globalState.activeRigs = {}
+end
+local activeRigs = globalState.activeRigs
+
 local state = {
-	rig = nil,
-	active = false,
+	rig = nil, -- последний задействованный риг (для обратной совместимости)
 	heartbeat = nil,
 	render = nil,
 }
+
+-- Программная панель IK (Utils/IKPanel): если модуль подключён — показываем/прячем её
+-- вместе с IK; если нет — плагин работает как обычно, без панели
+local function panelSync()
+	local panel = global.utils and global.utils.IKPanel
+	if panel and panel.Sync then
+		pcall(panel.Sync)
+	end
+end
+
+local function countActive()
+	local n = 0
+	for rig in pairs(activeRigs) do
+		if rig and rig.Parent then
+			n += 1
+		else
+			activeRigs[rig] = nil
+		end
+	end
+	return n
+end
+
+local function isActive(rig)
+	return rig ~= nil and activeRigs[rig] == true
+end
 
 local ToolController = global.classes.PluginToolController.new(toolbar, {
 	Name = "Toggle IK",
@@ -118,62 +160,128 @@ local function isIkModel(model)
 	return model.Name == "IK" and model.Parent ~= nil and model.Parent:IsA("Model")
 end
 
-local function getRig()
-	for _, item in SelectionService:Get() do
-		if item:IsA("Model") then
-			if isIkModel(item) then
-				return item.Parent
-			end
-			return item
+-- Риг для произвольного выделенного объекта (Model → сам риг, потомок → родительский риг)
+local function findRigFor(item)
+	if item:IsA("Model") then
+		if isIkModel(item) then
+			return item.Parent
 		end
-
-		local ancestor = item:FindFirstAncestorOfClass("Model")
-		while ancestor do
-			if isIkModel(ancestor) then
-				return ancestor.Parent
-			end
-			if ancestor:FindFirstChild("Config") or ancestor:FindFirstChildOfClass("Humanoid") then
-				return ancestor
-			end
-			ancestor = ancestor:FindFirstAncestorOfClass("Model")
-		end
+		return item
 	end
 
-	if state.rig and state.rig.Parent then
-		return state.rig
-	end
-
-	local fallback = workspace:FindFirstChild("Rig")
-	if fallback and fallback:IsA("Model") then
-		return fallback
+	local ancestor = item:FindFirstAncestorOfClass("Model")
+	while ancestor do
+		if isIkModel(ancestor) then
+			return ancestor.Parent
+		end
+		if ancestor:FindFirstChild("Config") or ancestor:FindFirstChildOfClass("Humanoid") then
+			return ancestor
+		end
+		ancestor = ancestor:FindFirstAncestorOfClass("Model")
 	end
 
 	return nil
 end
 
+-- Все риги, по которым сейчас есть ВЫДЕЛЕНИЕ (без fallback'ов)
+local function getSelectedRigs()
+	local rigs, seen = {}, {}
+	for _, item in SelectionService:Get() do
+		local rig = findRigFor(item)
+		if rig and not seen[rig] then
+			seen[rig] = true
+			table.insert(rigs, rig)
+		end
+	end
+	return rigs
+end
+
+-- Все риги сцены (модели с Humanoid или Config в workspace), кроме служебных моделей rig.IK
+local function getAllSceneRigs()
+	local rigs, seen = {}, {}
+	for _, obj in workspace:GetDescendants() do
+		if obj:IsA("Model") and not isIkModel(obj) and not seen[obj] then
+			if obj:FindFirstChildOfClass("Humanoid") ~= nil or obj:FindFirstChild("Config") ~= nil then
+				seen[obj] = true
+				table.insert(rigs, obj)
+			end
+		end
+	end
+	return rigs
+end
+
+-- Цели для переключателя Toggle IK: выделенные риги, иначе ВСЕ риги сцены
+local function getToggleTargets()
+	local rigs = getSelectedRigs()
+	if #rigs > 0 then
+		return rigs
+	end
+	return getAllSceneRigs()
+end
+
+-- Цели для вспомогательных кнопок (Select/Reset и т.д.):
+-- выделенные риги → активные риги → старый single-rig fallback
+local function getRigsToActOn()
+	local rigs = getSelectedRigs()
+	if #rigs > 0 then
+		return rigs
+	end
+
+	local active = {}
+	for rig in pairs(activeRigs) do
+		if rig and rig.Parent then
+			table.insert(active, rig)
+		end
+	end
+	if #active > 0 then
+		table.sort(active, function(a, b)
+			return a:GetFullName() < b:GetFullName()
+		end)
+		return active
+	end
+
+	local single = state.rig
+	if single and single.Parent then
+		return { single }
+	end
+
+	local fallback = workspace:FindFirstChild("Rig")
+	if fallback and fallback:IsA("Model") then
+		return { fallback }
+	end
+
+	return {}
+end
+
+
 -- ============================================================
 -- Статус GUI
 -- ============================================================
 local function updateFrames()
+	local n = countActive()
 	if GlobalFrame then
 		pcall(function()
-			GlobalFrame.Visible = state.active
+			GlobalFrame.Visible = n > 0
 			local label = GlobalFrame:FindFirstChild("Label")
 			if label then
-				label.Text = state.active and "Live Bone IK (Moon)" or ""
+				label.Text = n > 0 and "Live Bone IK (Moon)" or ""
 			end
 		end)
 	end
 
 	if LocalFrame then
 		pcall(function()
-			LocalFrame.Visible = state.rig ~= nil
+			LocalFrame.Visible = n > 0
 			local label = LocalFrame:FindFirstChild("Label")
-			if label and state.rig then
-				label.Text = state.active
-					and "IK active: animate targets in MoonAnimator"
-					or "IK inactive"
-				label.TextColor3 = state.active
+			if label then
+				if n == 1 then
+					label.Text = "IK active: animate targets in MoonAnimator"
+				elseif n > 1 then
+					label.Text = "IK active: " .. n .. " rigs"
+				else
+					label.Text = "IK inactive"
+				end
+				label.TextColor3 = n > 0
 					and Color3.fromRGB(85, 187, 255)
 					or Color3.fromRGB(255, 64, 64)
 			end
@@ -205,17 +313,38 @@ local function solveAll(rig)
 	end
 end
 
+local function disconnectSolvers()
+	if state.heartbeat then
+		state.heartbeat:Disconnect()
+		state.heartbeat = nil
+	end
+	if state.render then
+		state.render:Disconnect()
+		state.render = nil
+	end
+end
+
 local function tickSolve()
-	if not state.active then
-		return
+	local anyAlive = false
+	for rig in pairs(activeRigs) do
+		if rig and rig.Parent then
+			anyAlive = true
+			solveAll(rig)
+		else
+			activeRigs[rig] = nil -- риг удалили из workspace
+		end
 	end
-	if not state.rig or not state.rig.Parent then
-		return
+	globalState.ikActive = anyAlive
+	if not anyAlive then
+		disconnectSolvers()
 	end
-	solveAll(state.rig)
 end
 
 local function connectSolvers()
+	if state.heartbeat then
+		return -- уже подключено
+	end
+
 	state.heartbeat = RunService.Heartbeat:Connect(tickSolve)
 	state.render = nil
 
@@ -232,49 +361,63 @@ local function connectSolvers()
 	print("[IK Toggle] solvers: Heartbeat" .. (state.render and " + PreRender/RenderStepped" or ""))
 end
 
-local function disconnectSolvers()
-	if state.heartbeat then
-		state.heartbeat:Disconnect()
-		state.heartbeat = nil
-	end
-	if state.render then
-		state.render:Disconnect()
-		state.render = nil
-	end
-end
-
 -- ============================================================
 -- Включение и выключение IK
 -- ============================================================
-local function stopIK(restore)
-	disconnectSolvers()
-
-	if restore ~= false and state.rig and state.rig.Parent then
-		if SpineAdapter then
-			pcall(SpineAdapter.Restore, state.rig)
-		end
-		if Attach then
-			pcall(Attach.Restore, state.rig)
-		end
-		if BoneHandle then
-			pcall(BoneHandle.Restore, state.rig)
+local function stopIK(rig, restore)
+	if rig then
+		activeRigs[rig] = nil
+		if restore ~= false and rig.Parent then
+			if SpineAdapter then
+				pcall(SpineAdapter.Restore, rig)
+			end
+			if Attach then
+				pcall(Attach.Restore, rig)
+			end
+			if BoneHandle then
+				pcall(BoneHandle.Restore, rig)
+			end
 		end
 	end
 
-	state.active = false
+	-- state.rig намеренно оставляем: вспомогательные кнопки (Select/Reset)
+	-- смогут снова задействовать последний риг, как было в single-режиме
+	globalState.ikActive = countActive() > 0
+	if countActive() == 0 then
+		disconnectSolvers()
+	end
+	updateFrames()
+	setToggleActive(countActive() > 0)
+	panelSync()
+end
+
+local function stopAllIK(restore)
+	local rigs = {}
+	for rig in pairs(activeRigs) do
+		table.insert(rigs, rig)
+	end
+	for _, rig in ipairs(rigs) do
+		stopIK(rig, restore)
+	end
+	disconnectSolvers()
 	updateFrames()
 	setToggleActive(false)
+	panelSync()
 end
 
 local function startIK(rig)
-	stopIK(true)
-
 	if not SpineAdapter then
 		warn("[IK Toggle] Utils/BoneSpineAdapter не загружен!")
 		return false
 	end
+	if not rig then
+		return false
+	end
+	if activeRigs[rig] then
+		return true -- уже включён
+	end
 
-	-- Единый вызов создаёт ВСЕ контролы (спина, DK, голова, ноги, руки)
+	-- Единый вызов создаёт ВСЕ контролы (спина, DK, голова, ноги, руки, свои цепочки)
 	-- и привязывает их через Motor6D по Config.IkStructure
 	local ok, message = SpineAdapter.EnsureControls(rig)
 	if not ok then
@@ -303,42 +446,50 @@ local function startIK(rig)
 		pcall(BoneHandle.Bind, rig)
 	end
 
+	activeRigs[rig] = true
 	state.rig = rig
-	state.active = true
+	globalState.ikActive = true
 
 	solveAll(rig)
 	connectSolvers()
 	updateFrames()
 	setToggleActive(true)
+	panelSync()
 
 	print("[IK Toggle] Live IK включён для рига: " .. rig:GetFullName())
 	return true
 end
 
 -- ============================================================
--- Выделение и сброс контролов
+-- Выделение и сброс контролов.
+-- Все действия работают по «действующему набору»: выделенные риги,
+-- иначе все активные риги, иначе один риг (state.rig / workspace.Rig).
 -- ============================================================
 local function selectIkParts()
 	if not SpineAdapter then
 		return
 	end
 
-	local rig = getRig()
-	if not rig then
-		warn("[IK Toggle] выдели риг")
+	local rigs = getRigsToActOn()
+	if #rigs == 0 then
+		warn("[IK Toggle] не найден ни один риг (выдели риг в Explorer)")
 		return
 	end
 
-	if not state.active then
-		if not startIK(rig) then
-			return
+	local targets = {}
+	for _, rig in ipairs(rigs) do
+		if not isActive(rig) then
+			if not startIK(rig) then
+				continue
+			end
 		end
-	end
-
-	local targets = SpineAdapter.GetTargets(rig)
-	if Attach then
-		for _, part in Attach.GetTargets(rig) do
+		for _, part in SpineAdapter.GetTargets(rig) do
 			table.insert(targets, part)
+		end
+		if Attach then
+			for _, part in Attach.GetTargets(rig) do
+				table.insert(targets, part)
+			end
 		end
 	end
 
@@ -356,19 +507,24 @@ local function selectRootControls()
 		return
 	end
 
-	local rig = getRig()
-	if not rig then
-		warn("[IK Toggle] выдели риг")
+	local rigs = getRigsToActOn()
+	if #rigs == 0 then
+		warn("[IK Toggle] не найден ни один риг (выдели риг в Explorer)")
 		return
 	end
 
-	if not state.active then
-		if not startIK(rig) then
-			return
+	local roots = {}
+	for _, rig in ipairs(rigs) do
+		if not isActive(rig) then
+			if not startIK(rig) then
+				continue
+			end
+		end
+		for _, part in SpineAdapter.GetRootControls(rig) do
+			table.insert(roots, part)
 		end
 	end
 
-	local roots = SpineAdapter.GetRootControls(rig)
 	if #roots == 0 then
 		warn("[IK Toggle] RootControl не найдены")
 		return
@@ -382,12 +538,18 @@ local function resetRootControls()
 	if not SpineAdapter then
 		return
 	end
-	local rig = getRig()
-	if not rig then
-		warn("[IK Toggle] выдели риг")
+	local rigs = getRigsToActOn()
+	if #rigs == 0 then
+		warn("[IK Toggle] не найден ни один риг (выдели риг в Explorer)")
 		return
 	end
-	local count = SpineAdapter.ResetRootControls(rig)
+	local count = 0
+	for _, rig in ipairs(rigs) do
+		local ok, result = pcall(SpineAdapter.ResetRootControls, rig)
+		if ok and type(result) == "number" then
+			count += result
+		end
+	end
 	print("[IK Toggle] Хэндлов корней сброшено: " .. tostring(count))
 end
 
@@ -396,19 +558,24 @@ local function selectSpineControls()
 		return
 	end
 
-	local rig = getRig()
-	if not rig then
-		warn("[IK Toggle] выдели риг")
+	local rigs = getRigsToActOn()
+	if #rigs == 0 then
+		warn("[IK Toggle] не найден ни один риг (выдели риг в Explorer)")
 		return
 	end
 
-	if not state.active then
-		if not startIK(rig) then
-			return
+	local parts = {}
+	for _, rig in ipairs(rigs) do
+		if not isActive(rig) then
+			if not startIK(rig) then
+				continue
+			end
+		end
+		for _, part in SpineAdapter.GetSpineTargets(rig) do
+			table.insert(parts, part)
 		end
 	end
 
-	local parts = SpineAdapter.GetSpineTargets(rig)
 	if #parts == 0 then
 		warn("[IK Toggle] контролы спины не найдены")
 		return
@@ -423,59 +590,86 @@ local function resetSpineControls()
 		return
 	end
 
-	local rig = getRig()
-	if not rig then
-		warn("[IK Toggle] выдели риг")
+	local rigs = getRigsToActOn()
+	if #rigs == 0 then
+		warn("[IK Toggle] не найден ни один риг (выдели риг в Explorer)")
 		return
 	end
 
-	local count = SpineAdapter.ResetControls(rig)
-	if Attach then
-		count += Attach.ResetControls(rig)
+	local count = 0
+	for _, rig in ipairs(rigs) do
+		local ok, result = pcall(SpineAdapter.ResetControls, rig)
+		if ok and type(result) == "number" then
+			count += result
+		end
+		if Attach then
+			local ok2, result2 = pcall(Attach.ResetControls, rig)
+			if ok2 and type(result2) == "number" then
+				count += result2
+			end
+		end
 	end
 	print("[IK Toggle] Контролов сброшено: " .. tostring(count))
 end
 
 -- ============================================================
 -- Дополнительные хэндлы (Utils/IKAttach)
+-- Работают с выделением: каждый выделенный объект подключается к СВОЕМУ ригу.
 -- ============================================================
+local function groupSelectionByRig()
+	local selection = SelectionService:Get()
+	local byRig, rigs = {}, {}
+	for _, item in selection do
+		local rig = findRigFor(item)
+		if rig then
+			if not byRig[rig] then
+				byRig[rig] = {}
+				table.insert(rigs, rig)
+			end
+			if item ~= rig then
+				table.insert(byRig[rig], item)
+			end
+		end
+	end
+	return rigs, byRig
+end
+
 local function addHandles()
 	if not Attach then
 		warn("[IK Toggle] Utils/IKAttach не загружен")
 		return
 	end
 
-	local rig = getRig()
-	if not rig then
+	local rigs, byRig = groupSelectionByRig()
+	if #rigs == 0 then
 		warn("[IK Toggle] выдели объекты внутри рига")
 		return
 	end
 
-	local items = {}
-	for _, item in SelectionService:Get() do
-		if item ~= rig then
-			table.insert(items, item)
+	local allCreated = {}
+	for _, rig in ipairs(rigs) do
+		local items = byRig[rig]
+		if #items == 0 then
+			continue
+		end
+		if not isActive(rig) then
+			if not startIK(rig) then
+				continue
+			end
+		end
+
+		local created, messages = Attach.Add(rig, items)
+		for _, message in messages do
+			warn("[IK Toggle] пропущено: " .. message)
+		end
+		for _, part in created do
+			table.insert(allCreated, part)
 		end
 	end
 
-	if #items == 0 then
-		warn("[IK Toggle] выдели детали / модели / кости рига для подключения")
-		return
-	end
-
-	if not (state.active and state.rig == rig) then
-		if not startIK(rig) then
-			return
-		end
-	end
-
-	local created, messages = Attach.Add(rig, items)
-	for _, message in messages do
-		warn("[IK Toggle] пропущено: " .. message)
-	end
-	if #created > 0 then
-		SelectionService:Set(created)
-		print("[IK Toggle] Подключено к IK: " .. #created)
+	if #allCreated > 0 then
+		SelectionService:Set(allCreated)
+		print("[IK Toggle] Подключено к IK: " .. #allCreated)
 	end
 end
 
@@ -485,30 +679,27 @@ local function tagParts()
 		return
 	end
 
-	local rig = getRig()
-	if not rig then
+	local rigs, byRig = groupSelectionByRig()
+	if #rigs == 0 then
 		warn("[IK Toggle] выдели объекты внутри рига")
 		return
 	end
 
-	local items = {}
-	for _, item in SelectionService:Get() do
-		if item ~= rig then
-			table.insert(items, item)
+	local taggedTotal = 0
+	for _, rig in ipairs(rigs) do
+		local items = byRig[rig]
+		if #items == 0 then
+			continue
 		end
-	end
 
-	if #items == 0 then
-		warn("[IK Toggle] выдели детали / модели / кости рига")
-		return
+		local tagged, messages = Attach.Tag(rig, items)
+		for _, message in messages do
+			warn("[IK Toggle] пропущено: " .. message)
+		end
+		taggedTotal += #tagged
 	end
-
-	local tagged, messages = Attach.Tag(rig, items)
-	for _, message in messages do
-		warn("[IK Toggle] пропущено: " .. message)
-	end
-	if #tagged > 0 then
-		print("[IK Toggle] Помечено для автоподключения: " .. #tagged)
+	if taggedTotal > 0 then
+		print("[IK Toggle] Помечено для автоподключения: " .. taggedTotal)
 	end
 end
 
@@ -516,46 +707,57 @@ local function removeHandles()
 	if not Attach then
 		return
 	end
-	local rig = getRig()
-	if not rig then
+	local rigs, byRig = groupSelectionByRig()
+	if #rigs == 0 then
 		warn("[IK Toggle] выдели хэндл или подключённый объект")
 		return
 	end
-	local count = Attach.Remove(rig, SelectionService:Get())
+	local count = 0
+	for _, rig in ipairs(rigs) do
+		local ok, result = pcall(Attach.Remove, rig, byRig[rig])
+		if ok and type(result) == "number" then
+			count += result
+		end
+	end
 	print("[IK Toggle] Хэндлов удалено: " .. tostring(count))
 end
 
 local function diagnose()
-	local rig = getRig()
-	if not rig then
-		warn("[IK Toggle] выдели риг")
+	local rigs = getRigsToActOn()
+	if #rigs == 0 then
+		warn("[IK Toggle] не найден ни один риг (выдели риг в Explorer)")
 		return
 	end
 
-	print("==============================================")
-	print("[IK Toggle] ДИАГНОСТИКА " .. rig:GetFullName() .. " (IK " .. (state.active and "включён" or "выключен") .. ")")
+	for _, rig in ipairs(rigs) do
+		print("==============================================")
+		print("[IK Toggle] ДИАГНОСТИКА " .. rig:GetFullName() .. " (IK " .. (isActive(rig) and "включён" or "выключен") .. ")")
 
-	if SpineAdapter then
-		local driver = SpineAdapter.GetHeadDriver(rig)
-		if driver then
-			print("  [Голова]")
-			for _, line in driver:Describe() do
-				print("    " .. line)
+		if SpineAdapter then
+			local driver = SpineAdapter.GetHeadDriver(rig)
+			if driver then
+				print("  [Голова]")
+				for _, line in driver:Describe() do
+					print("    " .. line)
+				end
+			else
+				print("  [Голова] драйвер не создан")
 			end
-		else
-			print("  [Голова] драйвер не создан")
 		end
-	end
 
-	if Attach then
-		print("  [Подключённые объекты]")
-		Attach.Diagnose(rig)
+		if Attach then
+			print("  [Подключённые объекты]")
+			Attach.Diagnose(rig)
+		end
 	end
 	print("==============================================")
 end
 
 -- ============================================================
--- Привязка кнопок тулбара
+-- Привязка кнопок тулбара. Одна универсальная кнопка Toggle IK:
+--   • выделение из нескольких ригов → переключает их всех (multi)
+--   • один риг → включает/выключает его (single)
+--   • пустое выделение → работает со ВСЕМИ ригами сцены
 -- ============================================================
 ToolController:BindToolButton(function()
 	if not SpineAdapter then
@@ -563,19 +765,40 @@ ToolController:BindToolButton(function()
 		return false
 	end
 
-	local rig = getRig()
-	if not rig then
-		warn("[IK Toggle] выдели риг в Explorer")
+	local targets = getToggleTargets()
+	if #targets == 0 then
+		warn("[IK Toggle] не найден ни один риг: выдели риг(и) или добавь риг с Humanoid / Config в workspace")
 		return false
 	end
 
-	if state.active and state.rig == rig then
-		stopIK(true)
-		print("[IK Toggle] IK выключен, поза восстановлена")
+	local allActive = true
+	for _, rig in ipairs(targets) do
+		if not isActive(rig) then
+			allActive = false
+			break
+		end
+	end
+
+	if allActive then
+		for _, rig in ipairs(targets) do
+			stopIK(rig, true)
+		end
+		print("[IK Toggle] IK выключен (" .. #targets .. " ригов), позы восстановлены")
 		return false
 	end
 
-	return startIK(rig)
+	local started, failed = 0, 0
+	for _, rig in ipairs(targets) do
+		if startIK(rig) then
+			started += 1
+		else
+			failed += 1
+		end
+	end
+	if started > 0 and failed > 0 then
+		warn("[IK Toggle] включено: " .. started .. ", не удалось: " .. failed)
+	end
+	return started > 0
 end, false)
 
 selectButton.Click:Connect(selectIkParts)
@@ -593,7 +816,7 @@ ToolController:RegisterEvent(SelectionService.SelectionChanged, function()
 end)
 
 ToolController:BindToUnload(function()
-	pcall(stopIK, true)
+	pcall(stopAllIK, true)
 	GlobalFrame = nil
 	LocalFrame = nil
 	SpineAdapter = nil

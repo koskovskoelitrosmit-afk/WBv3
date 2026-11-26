@@ -1,24 +1,77 @@
 --!nonstrict
 --[[
-    Utils / BoneSpineAdapter  2.0.0-unified (Спина + DK + Голова + Ноги + Руки)
+    Utils / BoneSpineAdapter  2.1.0-unified (Спина + DK + Голова + Ноги + Руки + Свои цепочки)
 
-    ЕДИНЫЙ модуль костного IK для рига:
+    ЕДИНЫЙ модуль костного IK для рига (логика встроена сюда, а не в надстройку):
       1. Спина (SpineChain): FABRIK + скручивание (Twist) + приоритет поясницы (LumbarPriority)
       2. DK (DkChain, если RigType == "Man"): FABRIK + скручивание + приоритет DKMedium
       3. Голова (Head): через Utils/IKAttach (Motor6D.Transform / Direct) следует за FollowBone
       4. Ноги и Руки (Legs / Arms): двухкостный аналитический IK с Pole-вектором, RootControl
          и автоматическим следованием за якорными костями спины (Anchors.Leg / Anchors.Arm).
+      5. СВОИ ЦЕПОЧКИ (CustomChains в Config и/или созданные прямо на сцене через панель IK):
+         та же двухкостная математика, что у ног/рук: Root+Mid (+опциональная End-кость),
+         таргет (Target) и, по желанию, промежуточная часть с ЛЮБЫМ своим именем (Pole),
+         либо чисто таргет без промежуточной части. Можно указать свой RootControl и Anchor.
 
     РЕШЕНИЕ ПРОБЛЕМЫ С ПАРЕНТАМИ (IkStructure):
       В EnsureControls(rig) сначала гарантированно создаются ВСЕ контролы
-      (Spine -> Dk -> Head -> Legs -> Arms) внутри модели rig.IK,
+      (Spine -> Dk -> Head -> Legs -> Arms -> CustomChains) внутри модели rig.IK,
       и только ПОСЛЕ создания всех деталей функция applyIkStructure() привязывает их
       через Motor6D к родителям из config.IkStructure (или к HumanoidRootPart по умолчанию).
-      Благодаря эт��му любой контрол ног/рук/DK всегда находит SpineBaseControl / SpineTarget.
+      Благодаря этому любой контрол ног/рук/DK/свой всегда находит SpineBaseControl / SpineTarget.
+      Иерархия своих цепочек прописывается в том же Config.IkStructure по имени Part'а.
+
+    ФАНТОМНЫЙ ТОРС (IK Root):
+      Модель rig.IK создаётся с клоном HumanoidRootPart (видимый неоновый "IK ROOT").
+      Контролы — части тела персонажа, поэтому при повороте IK ROOT на 180°
+      ВСЕ IK-части сдвигаются вместе с ним (дельта применяется каждый кадр,
+      отключается атрибутом rig.IK "RootFollow" = false или чекбоксом в IK-панели).
+
+    НАСТРОЙКА ВИДА IK-ЧАСТЕЙ (Config.Appearance в конфиге рига):
+      module.Appearance = {
+          Transparency = 0.15,                 -- общая прозрачность (0 = видно, 1 = не видно)
+          Sizes  = { Base = 0.9, Target = 0.8, Lumbar = 0.8, Head = 0.8,
+                     LimbTarget = 0.6, Pole = 0.4, Root = 0.4 },
+          Colors = { Base = Color3.fromRGB(255,94,94), Target = Color3.fromRGB(255,214,79),
+                     Lumbar = ..., Head = ...,
+                     LimbTarget = { Leg = ..., Arm = ... },
+                     Pole       = { Leg = ..., Arm = ... },
+                     Root       = { Leg = ..., Arm = ... } },
+          Shapes = { Base = "Block", Target = "Ball", Lumbar = "Cylinder",
+                     Head = "Block", LimbTarget = "Ball", Pole = "Ball", Root = "Block" },
+      }
+
+    СВОИ ЦЕПОЧКИ В КОНФИГЕ (Config.CustomChains):
+      module.CustomChains = {
+          {
+              Name    = "Tail",             -- имя цепочки (для логов и панели)
+              Root    = "TailBoneRoot",     -- корневая кость (Bone)   — обязательно
+              Mid     = "TailBoneMid",      -- вторая кость  (Bone)    — обязательно
+              End     = nil,                -- конечная кость (Bone)    — необязательно
+              Mesh    = "TailMesh",         -- MeshPart для оценки длины — необязательно
+              Target  = "TailTarget",       -- имя создаваемого таргета — обязательно
+              Pole    = "TailPole",         -- имя промежуточной части с ЛЮБЫМ названием;
+                                            --   пусто/nil = чисто таргет без полюса
+              RootControl = "TailRootControl", -- необязательно; пусто = не создавать
+              Anchor  = "TorsoBoneRoot",    -- кость спины, за которой следует цепочка; nil = ни за кем
+              BendSign = 1,                 -- 1 / -1: направление сгиба, когда полюса нет
+              Length  = nil,                -- L2 вручную (необязательно)
+              -- внешний вид (необязательно):
+              Color = "FFAA00",             -- таргет ("RRGGBB" или Color3)
+              PoleColor = nil, RootColor = nil,
+              Shape = "Ball",               -- "Ball" | "Block" | "Cylinder" (для всей цепочки)
+              Size  = 0.6,                  -- размер таргета в studs (полюс/корень = 0.7x)
+              Transparency = 0.15,
+          },
+      }
+      Созданные на сцене цепочки хранятся в атрибуте "CustomChains" (JSON) на модели rig.IK
+      и подхватываются вместе с конфигными. Удаление — через панель IK (кнопки ✕).
 ]]
 
 local module = {}
-module.Version = "2.0.0-unified"
+module.Version = "2.1.0-unified"
+
+local HttpService = game:GetService("HttpService")
 
 local autopodviazka = true
 
@@ -66,6 +119,7 @@ module.Config = {
 	},
 
 	Tag = "R6IKRig_TAG",
+	Transparency = 0.15,
 
 	Anchors = {
 		Leg = "TorsoBoneRoot",
@@ -140,6 +194,12 @@ CFG.RootControls = {
 	Left = CFG.Legs.Left.RootControl,
 }
 
+-- Вперёд-объявления (определяются ниже по файлу)
+local getOrCreateIkModel
+local ensureControlPart
+local applyIkStructure
+local rootFollowState = setmetatable({}, { __mode = "k" })
+
 local cache = setmetatable({}, { __mode = "k" })
 local warned = {}
 
@@ -176,6 +236,194 @@ local function GetConfig(Rig)
 		warnOnce("Не удалось загрузить Config рига " .. Rig.Name .. ": " .. tostring(result))
 	end
 	return {}
+end
+
+-- Атрибут на модели rig.IK с JSON'ом цепочек, созданных на сцене
+local CUSTOM_CHAINS_ATTR = "CustomChains"
+-- Атрибут на rig.IK: двигать ли все IK-части вместе с фантомным IK ROOT
+local ROOT_FOLLOW_ATTR = "RootFollow"
+
+-- "Ball" | "Block" | "Cylinder" (строки, Enum.PartType, русские синонимы)
+local function parseShape(value, fallback)
+	if typeof(value) == "EnumItem" and value.EnumType == Enum.PartType then
+		return value
+	end
+	if type(value) == "string" then
+		local v = value:lower()
+		if v == "ball" or v == "сфера" or v == "шар" or v == "sphere" then
+			return Enum.PartType.Ball
+		elseif v == "block" or v == "box" or v == "cuboid" or v == "блок" or v == "куб" then
+			return Enum.PartType.Block
+		elseif v == "cylinder" or v == "цилиндр" then
+			return Enum.PartType.Cylinder
+		end
+	end
+	return fallback
+end
+
+-- Color3 | "RRGGBB" | "#RRGGBB" | {r,g,b}
+local function parseColor(value, fallback)
+	if typeof(value) == "Color3" then
+		return value
+	end
+	if type(value) == "string" then
+		local hex = value:gsub("^#", "")
+		if #hex == 6 then
+			local ok, color = pcall(function()
+				local r = tonumber(hex:sub(1, 2), 16)
+				local g = tonumber(hex:sub(3, 4), 16)
+				local b = tonumber(hex:sub(5, 6), 16)
+				return Color3.fromRGB(r, g, b)
+			end)
+			if ok then
+				return color
+			end
+		end
+	end
+	if type(value) == "table" then
+		local r, g, b = tonumber(value.r or value[1]), tonumber(value.g or value[2]), tonumber(value.b or value[3])
+		if r and g and b then
+			if r <= 1 and g <= 1 and b <= 1 then
+				return Color3.new(r, g, b)
+			end
+			return Color3.fromRGB(r, g, b)
+		end
+	end
+	return fallback
+end
+
+-- Внешний вид IK-частей: значения по умолчанию + Config.Appearance рига
+local function getAppearance(rig)
+	local config = GetConfig(rig)
+	local app = type(config.Appearance) == "table" and config.Appearance or {}
+
+	local merged = {
+		Transparency = CFG.Transparency or 0.15,
+		Sizes = {},
+		Colors = {},
+		Shapes = {},
+	}
+	for key, value in pairs(CFG.Sizes) do
+		merged.Sizes[key] = value
+	end
+	for key, value in pairs(CFG.Colors) do
+		merged.Colors[key] = value
+	end
+	merged.Shapes.Base = "Block"
+	merged.Shapes.Target = "Ball"
+	merged.Shapes.Lumbar = "Cylinder"
+	merged.Shapes.Head = "Block"
+	merged.Shapes.LimbTarget = "Ball"
+	merged.Shapes.Pole = "Ball"
+	merged.Shapes.Root = "Block"
+
+	if type(app.Transparency) == "number" then
+		merged.Transparency = math.clamp(app.Transparency, 0, 1)
+	end
+	if type(app.Sizes) == "table" then
+		for key, value in pairs(app.Sizes) do
+			if type(value) == "number" and value > 0 then
+				merged.Sizes[key] = value
+			end
+		end
+	end
+	if type(app.Colors) == "table" then
+		for key, value in pairs(app.Colors) do
+			merged.Colors[key] = value
+		end
+	end
+	if type(app.Shapes) == "table" then
+		for key, value in pairs(app.Shapes) do
+			merged.Shapes[key] = value
+		end
+	end
+
+	-- Атрибуты модели rig.IK (GUI панель) имеют высший приоритет
+	local ikModel = rig and rig:FindFirstChild("IK")
+	if ikModel then
+		local guiTransparency = ikModel:GetAttribute("IKTransparency")
+		if type(guiTransparency) == "number" then
+			merged.Transparency = math.clamp(guiTransparency, 0, 1)
+		end
+		local guiShape = ikModel:GetAttribute("IKShape")
+		if type(guiShape) == "string" and guiShape ~= "Auto" then
+			local parsed = parseShape(guiShape, nil)
+			if parsed then
+				for key in pairs(merged.Shapes) do
+					merged.Shapes[key] = guiShape
+				end
+			end
+		end
+	end
+
+	return merged
+end
+
+-- Размерный множитель из GUI-панели (атрибут rig.IK "IKSizeScale")
+local function getGuiSizeScale(rig)
+	local ikModel = rig and rig:FindFirstChild("IK")
+	local scale = ikModel and ikModel:GetAttribute("IKSizeScale")
+	if type(scale) == "number" and scale > 0 then
+		return scale
+	end
+	return 1
+end
+
+-- JSON цепочек, созданных на сцене (хранится на модели rig.IK)
+local function readSceneChains(rig)
+	local ikModel = rig and rig:FindFirstChild("IK")
+	local raw = ikModel and ikModel:GetAttribute(CUSTOM_CHAINS_ATTR)
+	if type(raw) ~= "string" or raw == "" then
+		return {}
+	end
+	local ok, decoded = pcall(function()
+		return HttpService:JSONDecode(raw)
+	end)
+	if not ok or type(decoded) ~= "table" then
+		return {}
+	end
+	return decoded
+end
+
+local function writeSceneChains(rig, list)
+	local ikModel, ikErr = getOrCreateIkModel(rig)
+	if not ikModel then
+		return false, ikErr
+	end
+	local ok, err = pcall(function()
+		ikModel:SetAttribute(CUSTOM_CHAINS_ATTR, HttpService:JSONEncode(list or {}))
+	end)
+	if not ok then
+		return false, "не удалось сохранить цепочки: " .. tostring(err)
+	end
+	return true
+end
+
+-- Все кастомные определения: Config.CustomChains + сценные (атрибут rig.IK)
+-- Каждая запись: { Name, Root, Mid, End?, Mesh?, Target, Pole?, RootControl?, Anchor?,
+--                  BendSign?, Length?, Color?, PoleColor?, RootColor?, Shape?, Size?,
+--                  Transparency?, _Scene? }
+local function getCustomChainDefs(rig)
+	local defs = {}
+	local config = GetConfig(rig)
+	if type(config.CustomChains) == "table" then
+		for _, def in ipairs(config.CustomChains) do
+			if type(def) == "table" then
+				local copy = {}
+				for key, value in pairs(def) do
+					copy[key] = value
+				end
+				defs[#defs + 1] = copy
+			end
+		end
+	end
+	for _, def in ipairs(readSceneChains(rig)) do
+		if type(def) == "table" then
+			def._Scene = true
+			defs[#defs + 1] = def
+		end
+	end
+	return defs
 end
 
 local function GetLimbConfig(rig, kind, side)
@@ -878,6 +1126,66 @@ local function bindHead(rig, meta)
 end
 
 -- ============================================================
+-- Rest-геометрия двухкостной цепочки (общая для ног/рук и своих цепочек)
+-- ============================================================
+local function computeChainGeometry(rig, root, mid, mesh, config, warnings, kindLabel)
+	kindLabel = kindLabel or "Custom"
+
+	local savedRoot = root.Transform
+	local savedMid = mid.Transform
+	root.Transform = CFrame.new()
+	mid.Transform = CFrame.new()
+
+	-- Вычисляем чистую rest-позу через localRest (без влияния Transform родительских костей)
+	local rootWorld = mesh.CFrame * localRest(root, mesh)
+	local midWorld = mesh.CFrame * localRest(mid, mesh)
+	local rootPosition = rootWorld.Position
+	local midPosition = midWorld.Position
+	local l1 = (midPosition - rootPosition).Magnitude
+
+	local endBone = findEndBone(rig, mid, kindLabel == "Arm" and "Arm" or "Leg", config, l1 * 0.5)
+	local endPosition
+	local l2
+	local dir = unit(midPosition - rootPosition) or -Vector3.yAxis
+
+	if config.Length and config.Length > 0.05 then
+		l2 = config.Length
+		endPosition = midPosition + dir * l2
+	elseif endBone then
+		local endWorld = mesh.CFrame * localRest(endBone, mesh)
+		endPosition = endWorld.Position
+		l2 = (endPosition - midPosition).Magnitude
+		if l2 < l1 * 0.55 then
+			l2 = estimateLength(mesh, rootPosition, midPosition, dir, l1)
+			endPosition = midPosition + dir * l2
+		end
+	else
+		l2 = estimateLength(mesh, rootPosition, midPosition, dir, l1)
+		endPosition = midPosition + dir * l2
+	end
+
+	root.Transform = savedRoot
+	mid.Transform = savedMid
+
+	if l1 < 0.01 or l2 < 0.01 then
+		return nil, "нулевая длина костей (" .. kindLabel .. ")"
+	end
+
+	return {
+		Root = root,
+		Mid = mid,
+		End = endBone,
+		L1 = l1,
+		L2 = l2,
+		LocalRoot = mesh.CFrame:PointToObjectSpace(rootPosition),
+		LocalMid = mesh.CFrame:PointToObjectSpace(midPosition),
+		LocalEnd = mesh.CFrame:PointToObjectSpace(endPosition),
+		RootRestRotation = mesh.CFrame.Rotation:Inverse() * rootWorld.Rotation,
+		MidRestRotation = mesh.CFrame.Rotation:Inverse() * midWorld.Rotation,
+	}
+end
+
+-- ============================================================
 -- Bind: Ноги и Руки (одна цепочка)
 -- ============================================================
 local function bindLimb(rig, meta, sideName, kind, claimed)
@@ -916,44 +1224,9 @@ local function bindLimb(rig, meta, sideName, kind, claimed)
 		return nil
 	end
 
-	local savedRoot = root.Transform
-	local savedMid = mid.Transform
-	root.Transform = CFrame.new()
-	mid.Transform = CFrame.new()
-
-	-- Вычисляем чистую rest-позу через localRest (без влияния Transform родительских костей)
-	local rootWorld = mesh.CFrame * localRest(root, mesh)
-	local midWorld = mesh.CFrame * localRest(mid, mesh)
-	local rootPosition = rootWorld.Position
-	local midPosition = midWorld.Position
-	local l1 = (midPosition - rootPosition).Magnitude
-
-	local endBone = findEndBone(rig, mid, kind, config, l1 * 0.5)
-	local endPosition
-	local l2
-	local dir = unit(midPosition - rootPosition) or -Vector3.yAxis
-
-	if config.Length and config.Length > 0.05 then
-		l2 = config.Length
-		endPosition = midPosition + dir * l2
-	elseif endBone then
-		local endWorld = mesh.CFrame * localRest(endBone, mesh)
-		endPosition = endWorld.Position
-		l2 = (endPosition - midPosition).Magnitude
-		if l2 < l1 * 0.55 then
-			l2 = estimateLength(mesh, rootPosition, midPosition, dir, l1)
-			endPosition = midPosition + dir * l2
-		end
-	else
-		l2 = estimateLength(mesh, rootPosition, midPosition, dir, l1)
-		endPosition = midPosition + dir * l2
-	end
-
-	root.Transform = savedRoot
-	mid.Transform = savedMid
-
-	if l1 < 0.01 or l2 < 0.01 then
-		table.insert(warnings, kind .. " " .. sideName .. ": нулевая длина костей")
+	local geometry, geomErr = computeChainGeometry(rig, root, mid, mesh, config, warnings, kind)
+	if not geometry then
+		table.insert(warnings, kind .. " " .. sideName .. ": " .. tostring(geomErr))
 		return nil
 	end
 
@@ -966,20 +1239,138 @@ local function bindLimb(rig, meta, sideName, kind, claimed)
 		Kind = kind,
 		Config = config,
 		Mesh = mesh,
-		Root = root,
-		Mid = mid,
-		End = endBone,
-		L1 = l1,
-		L2 = l2,
-		LocalRoot = mesh.CFrame:PointToObjectSpace(rootPosition),
-		LocalMid = mesh.CFrame:PointToObjectSpace(midPosition),
-		LocalEnd = mesh.CFrame:PointToObjectSpace(endPosition),
-		RootRestRotation = mesh.CFrame.Rotation:Inverse() * rootWorld.Rotation,
-		MidRestRotation = mesh.CFrame.Rotation:Inverse() * midWorld.Rotation,
+		Root = geometry.Root,
+		Mid = geometry.Mid,
+		End = geometry.End,
+		L1 = geometry.L1,
+		L2 = geometry.L2,
+		LocalRoot = geometry.LocalRoot,
+		LocalMid = geometry.LocalMid,
+		LocalEnd = geometry.LocalEnd,
+		RootRestRotation = geometry.RootRestRotation,
+		MidRestRotation = geometry.MidRestRotation,
 		BendAxis = mesh.CFrame:VectorToObjectSpace(defaultBend),
 		Target = getControl(rig, config.Target),
-		Pole = getControl(rig, config.Pole),
+		Pole = config.Pole and getControl(rig, config.Pole) or nil,
 		RootControl = config.RootControl and getControl(rig, config.RootControl) or nil,
+	}
+end
+
+-- ============================================================
+-- Bind: Своя цепочка (CustomChains): двухкостный IK с полюсом любым именем
+-- ============================================================
+local function bindCustomChain(rig, meta, def, claimed)
+	local warnings = meta.Warnings
+	local name = tostring(def.Name or def.Target or "Custom")
+	local errs = {}
+
+	if not def.Root or type(def.Root) ~= "string" then
+		table.insert(errs, "Root (имя корневой кости) не задан")
+	end
+	if not def.Mid or type(def.Mid) ~= "string" then
+		table.insert(errs, "Mid (имя второй кости) не задан")
+	end
+	if not def.Target or type(def.Target) ~= "string" or def.Target == "" then
+		table.insert(errs, "Target (имя создаваемого таргета) не задан")
+	end
+
+	local root = def.Root and findBone(rig, def.Root) or nil
+	local mid = def.Mid and findBone(rig, def.Mid) or nil
+
+	if def.Root and not root then
+		table.insert(errs, "кость Root '" .. tostring(def.Root) .. "' не найдена")
+	end
+	if def.Mid and not mid then
+		table.insert(errs, "кость Mid '" .. tostring(def.Mid) .. "' не найдена")
+	end
+	if #errs > 0 then
+		table.insert(warnings, "Custom '" .. name .. "': " .. table.concat(errs, "; "))
+		return nil
+	end
+
+	claimed[root] = claimed[root] or "Custom"
+	claimed[mid] = claimed[mid] or "Custom"
+
+	local lengthValue = tonumber(def.Length)
+
+	-- Color3 в JSON не кодируется — храним как "#RRGGBB"
+	local function colorToJson(value)
+		if typeof(value) == "Color3" then
+			return "#" .. value:ToHex()
+		end
+		return value
+	end
+
+	local chainConfig = {
+		Target = def.Target,
+		Pole = (type(def.Pole) == "string" and def.Pole ~= "") and def.Pole or nil,
+		RootControl = (type(def.RootControl) == "string" and def.RootControl ~= "") and def.RootControl or nil,
+		End = def.End,
+		Mesh = def.Mesh,
+		Anchor = def.Anchor,
+		Length = lengthValue,
+		BendSign = tonumber(def.BendSign),
+		-- внешний вид (необязательно)
+		Color = colorToJson(def.Color),
+		PoleColor = colorToJson(def.PoleColor),
+		RootColor = colorToJson(def.RootColor),
+		Shape = def.Shape,
+		Size = tonumber(def.Size),
+		Transparency = tonumber(def.Transparency),
+		_Scene = def._Scene == true,
+	}
+
+	local mesh = nil
+	if chainConfig.Mesh and chainConfig.Mesh ~= "" then
+		local named = rig:FindFirstChild(chainConfig.Mesh, true)
+		if named and named:IsA("BasePart") then
+			mesh = named
+		else
+			table.insert(warnings, "Custom '" .. name .. "': Mesh '" .. tostring(chainConfig.Mesh) .. "' не найден, используется меш костей")
+		end
+	end
+if not mesh then
+		mesh = meshOf(root) or getRoot(rig)
+	end
+	if not mesh then
+		table.insert(warnings, "Custom '" .. name .. "': не найден MeshPart для костей")
+		return nil
+	end
+
+	local geometry, geomErr = computeChainGeometry(rig, root, mid, mesh, chainConfig, warnings, "Custom '" .. name .. "'")
+	if not geometry then
+		table.insert(warnings, tostring(geomErr))
+		return nil
+	end
+
+	local rootPart = getRoot(rig)
+	local forward = rootPart and rootPart.CFrame.LookVector or Vector3.new(0, 0, -1)
+	local bendSign = chainConfig.BendSign or CFG.BendSign or 1
+	if bendSign == 0 then
+		bendSign = 1
+	end
+	local defaultBend = forward * bendSign
+
+	return {
+		Side = name,
+		Kind = "Custom",
+		CustomName = name,
+		Config = chainConfig,
+		Mesh = mesh,
+		Root = geometry.Root,
+		Mid = geometry.Mid,
+		End = geometry.End,
+		L1 = geometry.L1,
+		L2 = geometry.L2,
+		LocalRoot = geometry.LocalRoot,
+		LocalMid = geometry.LocalMid,
+		LocalEnd = geometry.LocalEnd,
+		RootRestRotation = geometry.RootRestRotation,
+		MidRestRotation = geometry.MidRestRotation,
+		BendAxis = mesh.CFrame:VectorToObjectSpace(defaultBend),
+		Target = getControl(rig, chainConfig.Target),
+		Pole = chainConfig.Pole and getControl(rig, chainConfig.Pole) or nil,
+		RootControl = chainConfig.RootControl and getControl(rig, chainConfig.RootControl) or nil,
 	}
 end
 
@@ -997,6 +1388,7 @@ local function bind(rig)
 		Chains = {},
 		Legs = {},
 		Arms = {},
+		Custom = {},
 		Enabled = false,
 	}
 
@@ -1017,6 +1409,18 @@ local function bind(rig)
 		if meta.Dk then
 			for _, b in meta.Dk.Bones do
 				claimed[b] = "Dk"
+			end
+		end
+
+		-- Свои цепочки (Config.CustomChains + созданные на сцене через панель IK).
+		-- Привязываем ДО конечностей: явные кастомные кости пользователя
+		-- приоритетнее авто-поиска ног/рук (иначе детектор может забрать их как "Leg").
+		meta.Custom = {}
+		for _, def in ipairs(getCustomChainDefs(rig)) do
+			local chain = bindCustomChain(rig, meta, def, claimed)
+			if chain then
+				table.insert(meta.Chains, chain)
+				table.insert(meta.Custom, chain)
 			end
 		end
 
@@ -1088,6 +1492,9 @@ function module.Restore(rig)
 		return
 	end
 
+	-- не копируем «устаревшую» дельту IK ROOT после повторного включения
+	rootFollowState[rig] = nil
+
 	if meta.Spine then
 		for _, bone in meta.Spine.Bones do
 			if bone.Parent then
@@ -1135,8 +1542,15 @@ local function restLimbPositions(rig, chain)
 	result.Root = mc:PointToWorldSpace(chain.LocalRoot)
 	if chain.Kind == "Arm" then
 		result.Pole = midWorld
-		- forward * math.max(chain.L1 * 0.7, 0.5)
+			- forward * math.max(chain.L1 * 0.7, 0.5)
 			+ rightVector * (sideSign * math.max(chain.L1 * 0.35, 0.3))
+	elseif chain.Kind == "Custom" then
+		-- Полюс вдоль оси сгиба (BendAxis): удобно для хвоста, гривы и т.п.
+		local bendDir = mc:VectorToWorldSpace(chain.BendAxis)
+		if bendDir.Magnitude < 0.001 then
+			bendDir = forward
+		end
+		result.Pole = midWorld + bendDir.Unit * math.max(chain.L1 * 0.9, 0.5)
 	else
 		result.Pole = midWorld + forward * math.max(chain.L1 * 0.7, 0.5)
 	end
@@ -1286,9 +1700,66 @@ local function addLabel(part)
 	billboard.Parent = part
 end
 
-local function getOrCreateIkModel(rig)
+-- Делает фантомный корень rig.IK заметным и подписанным:
+-- это ЧАСТЬ ТЕЛА рига — покрутив его, ты поворачиваешь все IK-части разом.
+local IK_ROOT_ATTR = "IKRoot"
+
+local function styleIkRoot(ikModel)
+	local ikRoot = nil
+	if ikModel.PrimaryPart and ikModel.PrimaryPart:IsA("BasePart") then
+		ikRoot = ikModel.PrimaryPart
+	end
+	if not ikRoot then
+		ikRoot = findPartBySuffix(ikModel, "HumanoidRootPart")
+		if ikRoot then
+			ikModel.PrimaryPart = ikRoot
+		end
+	end
+	if not ikRoot then
+		return nil
+	end
+
+	ikRoot.Anchored = true
+	ikRoot.CanCollide = false
+	ikRoot.CanTouch = false
+	ikRoot.CanQuery = true
+	ikRoot.CastShadow = false
+	ikRoot.Massless = true
+	ikRoot.Locked = false
+	ikRoot.Material = Enum.Material.Neon
+	ikRoot.Color = Color3.fromRGB(255, 128, 64)
+	ikRoot.Transparency = 0.45
+	ikRoot:SetAttribute(IK_ROOT_ATTR, true)
+
+	if not ikRoot:FindFirstChild("BoneIKLabel") then
+		local billboard = Instance.new("BillboardGui")
+		billboard.Name = "BoneIKLabel"
+		billboard.AlwaysOnTop = true
+		billboard.Size = UDim2.fromOffset(240, 30)
+		billboard.StudsOffset = Vector3.new(0, 2.2, 0)
+
+		local label = Instance.new("TextLabel")
+		label.Name = "Label"
+		label.BackgroundTransparency = 1
+		label.Size = UDim2.fromScale(1, 1)
+		label.Font = Enum.Font.Code
+		label.TextScaled = true
+		label.TextColor3 = Color3.fromRGB(255, 190, 120)
+		label.TextStrokeColor3 = Color3.new()
+		label.TextStrokeTransparency = 0.4
+		label.Text = "IK ROOT (крути меня)"
+		label.Parent = billboard
+
+		billboard.Parent = ikRoot
+	end
+
+	return ikRoot
+end
+
+getOrCreateIkModel = function(rig)
 	local ikModel = rig:FindFirstChild("IK")
 	if ikModel and ikModel:IsA("Model") then
+		styleIkRoot(ikModel)
 		return ikModel
 	end
 
@@ -1316,15 +1787,57 @@ local function getOrCreateIkModel(rig)
 	end
 	ikRoot.Parent = ikModel
 	ikModel.PrimaryPart = ikRoot
+	styleIkRoot(ikModel)
 
 	return ikModel
 end
 
+-- Ключи Appearance.Shapes для разных видов контролов
+local KIND_TO_APPEARANCE = {
+	Base = "Base",
+	Target = "Target",
+	Lumbar = "Lumbar",
+	Head = "Head",
+	LimbTarget = "LimbTarget",
+	Pole = "Pole",
+	Root = "Root",
+	CustomTarget = "LimbTarget",
+	CustomPole = "Pole",
+	CustomRoot = "Root",
+}
+
 -- Этап 1: Создаёт или возвращает Part контрола внутри rig.IK (БЕЗ немедленной привязки Motor6D,
 -- чтобы не зависеть от порядка создания парентов).
-local function ensureControlPart(rig, ikModel, name, cframe, color, size, shape)
+-- transparency/kind: необязательно. Прозрачность по умолчанию — Config.Appearance / атрибут rig.IK "IKTransparency".
+-- Форма: атрибут rig.IK "IKShape" (GUI) > аргумент shape > Config.Appearance.Shapes[kind] > Ball.
+ensureControlPart = function(rig, ikModel, name, cframe, color, size, shape, transparency, kind)
 	if not name or name == "" then
 		return nil, "пустое имя контрола"
+	end
+
+	local appearance = getAppearance(rig)
+	local scale = getGuiSizeScale(rig)
+	local baseSize = (type(size) == "number" and size > 0) and size or 0.6
+	local partTransparency = transparency
+	if type(partTransparency) ~= "number" then
+		partTransparency = appearance.Transparency
+	end
+	partTransparency = math.clamp(partTransparency, 0, 1)
+
+	local guiShape = ikModel:GetAttribute("IKShape")
+	local resolvedShape = nil
+	if type(guiShape) == "string" and guiShape ~= "Auto" then
+		resolvedShape = parseShape(guiShape, nil)
+	end
+	if not resolvedShape then
+		resolvedShape = parseShape(shape, nil)
+	end
+	if not resolvedShape and kind then
+		local appKey = KIND_TO_APPEARANCE[kind] or kind
+		resolvedShape = parseShape(appearance.Shapes[appKey], nil)
+	end
+	if not resolvedShape then
+		resolvedShape = Enum.PartType.Ball
 	end
 
 	local existing = ikModel:FindFirstChild(name)
@@ -1334,27 +1847,37 @@ local function ensureControlPart(rig, ikModel, name, cframe, color, size, shape)
 		end
 		existing.CanCollide = false
 		existing.CanTouch = false
-		existing.CanQuery = false
+		existing.CanQuery = true
 		existing.CastShadow = false
 		existing.Massless = true
+		existing:SetAttribute("IKControl", true)
+		existing:SetAttribute("IKBaseSize", baseSize)
+		existing:SetAttribute("IKKind", kind or existing:GetAttribute("IKKind") or "Custom")
+		if not existing:GetAttribute("IKBaseShape") then
+			existing:SetAttribute("IKBaseShape", existing.Shape.Name)
+		end
 		return existing, false
 	end
 
 	local part = Instance.new("Part")
 	part.Name = name
-	part.Shape = shape or Enum.PartType.Ball
-	part.Size = Vector3.new(size, size, size)
+	part.Shape = resolvedShape
+	part.Size = Vector3.new(baseSize * scale, baseSize * scale, baseSize * scale)
 	part.Material = Enum.Material.Neon
-	part.Color = color
-	part.Transparency = 0.15
+	part.Color = color or Color3.fromRGB(255, 255, 255)
+	part.Transparency = partTransparency
 	part.Anchored = true
 	part.CanCollide = false
 	part.CanTouch = false
-	part.CanQuery = false
+	part.CanQuery = true
 	part.CastShadow = false
 	part.Massless = true
 	part.Locked = false
 	part.CFrame = typeof(cframe) == "Vector3" and CFrame.new(cframe) or cframe
+	part:SetAttribute("IKControl", true)
+	part:SetAttribute("IKBaseSize", baseSize)
+	part:SetAttribute("IKKind", kind or "Custom")
+	part:SetAttribute("IKBaseShape", resolvedShape.Name)
 	part.Parent = ikModel
 	addLabel(part)
 
@@ -1373,7 +1896,7 @@ end
 
 -- Этап 2: Привязывает ВСЕ контролы через Motor6D строго ПОСЛЕ того, как все Part уже созданы в rig.IK.
 -- Родители берутся из config.IkStructure (с поддержкой запасного config.IkStructureLegsArms).
-local function applyIkStructure(rig, ikModel, entries)
+applyIkStructure = function(rig, ikModel, entries)
 	if not autopodviazka then
 		return
 	end
@@ -1428,12 +1951,13 @@ function module.EnsureControls(rig)
 		return false, ikErr
 	end
 
+	local appearance = getAppearance(rig)
 	local rest = restPositions(meta)
 	local created = 0
 	local allControlEntries = {}
 
-	local function make(name, cf, color, size, shape)
-		local part, isNew = ensureControlPart(rig, ikModel, name, cf, color, size, shape)
+	local function make(name, cf, color, size, shape, transparency, kind)
+		local part, isNew = ensureControlPart(rig, ikModel, name, cf, color, size, shape, transparency, kind)
 		if not part then
 			return nil, isNew
 		end
@@ -1445,83 +1969,138 @@ function module.EnsureControls(rig)
 	end
 
 	local config = GetConfig(rig)
+	local appColors = appearance.Colors
+	local appSizes = appearance.Sizes
+	local appT = appearance.Transparency
+
+	local function limbColor(key, side, fallback)
+		local v = appColors[key]
+		if type(v) == "table" then
+			v = v[side]
+		end
+		return parseColor(v, fallback)
+	end
 
 	-- 1. Спина
 	if meta.Spine then
-		local p, err = make(config.Base, rest.Base, CFG.Colors.Base, CFG.Sizes.Base, Enum.PartType.Block)
+		local p, err = make(config.Base, rest.Base, parseColor(appColors.Base, CFG.Colors.Base), appSizes.Base, nil, appT, "Base")
 		if not p then return false, err end
 
-		p, err = make(config.Target, rest.Target, CFG.Colors.Target, CFG.Sizes.Target, Enum.PartType.Ball)
+		p, err = make(config.Target, rest.Target, parseColor(appColors.Target, CFG.Colors.Target), appSizes.Target, nil, appT, "Target")
 		if not p then return false, err end
 
-		p, err = make(config.LumbarControl, rest.Lumbar, CFG.Colors.Lumbar, CFG.Sizes.Lumbar, Enum.PartType.Cylinder)
+		p, err = make(config.LumbarControl, rest.Lumbar, parseColor(appColors.Lumbar, CFG.Colors.Lumbar), appSizes.Lumbar, nil, appT, "Lumbar")
 		if not p then return false, err end
 	end
 
 	-- 2. DK (если RigType == "Man")
 	if meta.Dk and config.RigType == "Man" then
-		local p, err = make(config.DKBase, rest.DKBase, CFG.Colors.Base, CFG.Sizes.Base, Enum.PartType.Block)
+		local p, err = make(config.DKBase, rest.DKBase, parseColor(appColors.Base, CFG.Colors.Base), appSizes.Base, nil, appT, "Base")
 		if not p then return false, err end
 
-		p, err = make(config.DKTarget, rest.DKTarget, CFG.Colors.Target, CFG.Sizes.Target, Enum.PartType.Ball)
+		p, err = make(config.DKTarget, rest.DKTarget, parseColor(appColors.Target, CFG.Colors.Target), appSizes.Target, nil, appT, "Target")
 		if not p then return false, err end
 
-		p, err = make(config.DKMediumControl, rest.DKMedium, CFG.Colors.Lumbar, CFG.Sizes.Lumbar, Enum.PartType.Cylinder)
+		p, err = make(config.DKMediumControl, rest.DKMedium, parseColor(appColors.Lumbar, CFG.Colors.Lumbar), appSizes.Lumbar, nil, appT, "Lumbar")
 		if not p then return false, err end
 	end
 
 	-- 3. Голова
 	if meta.Head and config.Head then
-		local p, err = make(config.Head.Control, rest.Head, CFG.Colors.Head, CFG.Sizes.Head, Enum.PartType.Block)
+		local p, err = make(config.Head.Control, rest.Head, parseColor(appColors.Head, CFG.Colors.Head), appSizes.Head, nil, appT, "Head")
 		if not p then return false, err end
 	end
 
-	-- 4. Ноги и Руки (Target, Pole, RootControl)
+	-- 4. Ноги и Руки (Target, Pole, RootControl) и 5. Свои цепочки
 	for _, chain in meta.Chains do
 		local limbCfg = chain.Config
+		local isCustom = chain.Kind == "Custom"
 		local isArm = chain.Kind == "Arm"
+		local sideKey = isArm and "Arm" or "Leg"
 		local limbRest = restLimbPositions(rig, chain)
+
+		-- Цвета / размеры / прозрачность: на цепочке (Config) > Appearance > дефолты
+		local targetColor, poleColor, rootColor = nil, nil, nil
+		local targetSize, poleSize, rootSize = nil, nil, nil
+		local chainTransparency = appT
+		local chainShape = nil
+
+		if isCustom then
+			targetColor = parseColor(limbCfg.Color, limbColor("LimbTarget", "Leg", CFG.Colors.LimbTarget.Leg))
+			poleColor = parseColor(limbCfg.PoleColor, parseColor(limbCfg.Color, limbColor("Pole", "Leg", CFG.Colors.Pole.Leg)))
+			rootColor = parseColor(limbCfg.RootColor, limbColor("Root", "Leg", CFG.Colors.Root.Leg))
+			targetSize = (type(limbCfg.Size) == "number" and limbCfg.Size > 0) and limbCfg.Size or appSizes.LimbTarget
+			poleSize = targetSize * 0.7
+			rootSize = targetSize * 0.7
+			if type(limbCfg.Transparency) == "number" then
+				chainTransparency = math.clamp(limbCfg.Transparency, 0, 1)
+			end
+			chainShape = limbCfg.Shape
+		else
+			targetColor = limbColor("LimbTarget", sideKey, isArm and CFG.Colors.LimbTarget.Arm or CFG.Colors.LimbTarget.Leg)
+			poleColor = limbColor("Pole", sideKey, isArm and CFG.Colors.Pole.Arm or CFG.Colors.Pole.Leg)
+			rootColor = limbColor("Root", sideKey, isArm and CFG.Colors.Root.Arm or CFG.Colors.Root.Leg)
+			targetSize = appSizes.LimbTarget
+			poleSize = appSizes.Pole
+			rootSize = appSizes.Root
+		end
+
+		local targetKind = isCustom and "CustomTarget" or "LimbTarget"
+		local poleKind = isCustom and "CustomPole" or "Pole"
+		local rootKind = isCustom and "CustomRoot" or "Root"
 
 		local targetPart, targetErr = make(
 			limbCfg.Target,
 			CFrame.new(limbRest.Target),
-			isArm and CFG.Colors.LimbTarget.Arm or CFG.Colors.LimbTarget.Leg,
-			CFG.Sizes.LimbTarget,
-			Enum.PartType.Ball
+			targetColor,
+			targetSize,
+			chainShape,
+			chainTransparency,
+			targetKind
 		)
 		if not targetPart then return false, targetErr end
-		-- Авто-починка: если старый таргет в rig.IK застрял в районе колена, переносим его на щиколотку
-		local midWorldPos = chain.Mesh.CFrame:PointToWorldSpace(chain.LocalMid)
-		if (targetPart.Position - midWorldPos).Magnitude < chain.L1 * 0.45 then
-			targetPart.CFrame = CFrame.new(limbRest.Target)
-			allControlEntries[#allControlEntries].IsNew = true
+		if not isCustom then
+			-- Авто-починка: если старый таргет в rig.IK застрял в районе колена, переносим его на щиколотку
+			local midWorldPos = chain.Mesh.CFrame:PointToWorldSpace(chain.LocalMid)
+			if (targetPart.Position - midWorldPos).Magnitude < chain.L1 * 0.45 then
+				targetPart.CFrame = CFrame.new(limbRest.Target)
+				allControlEntries[#allControlEntries].IsNew = true
+			end
 		end
 		chain.Target = targetPart
 
-		local polePart, poleErr = make(
-			limbCfg.Pole,
-			CFrame.new(limbRest.Pole),
-			isArm and CFG.Colors.Pole.Arm or CFG.Colors.Pole.Leg,
-			CFG.Sizes.Pole,
-			Enum.PartType.Ball
-		)
-		if not polePart then return false, poleErr end
-		chain.Pole = polePart
+		if limbCfg.Pole and limbCfg.Pole ~= "" then
+			local polePart, poleErr = make(
+				limbCfg.Pole,
+				CFrame.new(limbRest.Pole),
+				poleColor,
+				poleSize,
+				chainShape,
+				chainTransparency,
+				poleKind
+			)
+			if not polePart then return false, poleErr end
+			chain.Pole = polePart
+		else
+			chain.Pole = nil
+		end
 
 		if CFG.RootControlsEnabled and limbCfg.RootControl then
 			local rootPartCtrl, rootErr = make(
 				limbCfg.RootControl,
 				CFrame.new(limbRest.Root),
-				isArm and CFG.Colors.Root.Arm or CFG.Colors.Root.Leg,
-				CFG.Sizes.Root,
-				Enum.PartType.Block
+				rootColor,
+				rootSize,
+				chainShape,
+				chainTransparency,
+				rootKind
 			)
 			if not rootPartCtrl then return false, rootErr end
 			chain.RootControl = rootPartCtrl
 		end
 	end
 
-	-- 5. Второй проход: привязываем Motor6D для всех контролов по config.IkStructure
+	-- 6. Второй проход: привязываем Motor6D для всех контролов по config.IkStructure
 	-- (теперь SpineBaseControl и все остальные родители 100% существуют в rig.IK!)
 	applyIkStructure(rig, ikModel, allControlEntries)
 
@@ -1558,7 +2137,7 @@ function module.EnsureControls(rig)
 			chain.Root.Name,
 			chain.Mid.Name,
 			chain.Target and chain.Target.Name or "MISSING",
-			chain.Pole and chain.Pole.Name or "MISSING",
+			chain.Pole and chain.Pole.Name or "без полюса",
 			chain.RootControl and chain.RootControl.Name or "off",
 			tostring(parentInIk)
 			))
@@ -1567,7 +2146,7 @@ function module.EnsureControls(rig)
 		warn("[BoneSpineAdapter] " .. warning)
 	end
 
-	return true, "контролы спины, головы, ног и рук готовы"
+	return true, "контролы спины, головы, ног, рук и своих цепочек готовы"
 end
 
 -- ============================================================
@@ -1723,7 +2302,13 @@ end
 function module.GetAnchorName(kind, rig)
 	local config = GetConfig(rig)
 	local anchors = config.Anchors or CFG.Anchors
-	return kind == "Arm" and anchors.Arm or anchors.Leg
+	if kind == "Arm" then
+		return anchors.Arm
+	elseif kind == "Leg" then
+		return anchors.Leg
+	end
+	-- Custom: якорь задаётся только явно через дефиницию цепочки (Anchor = "BoneName")
+	return nil
 end
 
 -- ============================================================
@@ -2269,7 +2854,352 @@ local function solveLimbChain(rig, meta, chain)
 end
 
 -- ============================================================
--- SolveRig: Спина -> DK -> Голова -> Ноги и Руки
+-- Фантомный IK ROOT: крутишь его — все IK-части едут вместе с ним
+-- ============================================================
+local function ikModelOf(rig)
+	local ikModel = rig and rig:FindFirstChild("IK")
+	if ikModel and ikModel:IsA("Model") then
+		return ikModel
+	end
+	return nil
+end
+
+local function ikRootOf(rig)
+	local ikModel = ikModelOf(rig)
+	local primary = ikModel and ikModel.PrimaryPart
+	if primary and primary:IsA("BasePart") then
+		return primary
+	end
+	return ikModel and findPartBySuffix(ikModel, "HumanoidRootPart") or nil
+end
+
+module.GetIkModel = ikModelOf
+module.GetIkRoot = ikRootOf
+
+local function ikRootFollowEnabled(ikModel)
+	local flag = ikModel and ikModel:GetAttribute(ROOT_FOLLOW_ATTR)
+	if flag == nil then
+		return true -- по умолчанию ВКЛ: части тела должны двигаться за телом
+	end
+	return flag == true
+end
+
+-- Применяет дельту сдвинутого IK ROOT ко всем IKControl-частям.
+-- Идемпотентно: сохранённая поза обновляется каждый вызов, поэтому
+-- двойной вызов за кадр (Heartbeat + PreRender) не удваивает движение.
+local function applyIkRootFollow(rig)
+	local ikModel = ikModelOf(rig)
+	local ikRoot = ikRootOf(rig)
+	if not ikModel or not ikRoot then
+		rootFollowState[rig] = nil
+		return
+	end
+
+	local current = ikRoot.CFrame
+	local last = rootFollowState[rig]
+	rootFollowState[rig] = current
+
+	if not ikRootFollowEnabled(ikModel) or not last then
+		return
+	end
+
+	local delta = current * last:Inverse()
+	local positionDelta = delta.Position.Magnitude
+	local _, angleDelta = delta:ToAxisAngle()
+	if positionDelta < 1e-4 and math.abs(angleDelta) < 1e-4 then
+		return
+	end
+
+	for _, desc in ipairs(ikModel:GetDescendants()) do
+		if desc:IsA("BasePart") and desc ~= ikRoot and desc:GetAttribute("IKControl") == true then
+			desc.CFrame = delta * desc.CFrame
+		end
+	end
+end
+
+-- Привязка IK ROOT к позе реального HumanoidRootPart (с сохранением офсетов контролов)
+function module.ResetIkRoot(rig)
+	local ikModel = ikModelOf(rig)
+	local ikRoot = ikRootOf(rig)
+	local body = getRoot(rig)
+	if not ikModel or not ikRoot or not body then
+		return false, "не найден IK ROOT или HumanoidRootPart рига"
+	end
+
+	local delta = body.CFrame * ikRoot.CFrame:Inverse()
+	ikRoot.CFrame = body.CFrame
+	for _, desc in ipairs(ikModel:GetDescendants()) do
+		if desc:IsA("BasePart") and desc ~= ikRoot and desc:GetAttribute("IKControl") == true then
+			desc.CFrame = delta * desc.CFrame
+		end
+	end
+	rootFollowState[rig] = ikRoot.CFrame
+	return true
+end
+
+-- Включить/выключить перенос дельты IK ROOT на IK-части (атрибут на модели rig.IK)
+function module.SetIkRootFollow(rig, enabled)
+	local ikModel = ikModelOf(rig)
+	if not ikModel then
+		return false
+	end
+	ikModel:SetAttribute(ROOT_FOLLOW_ATTR, enabled == true)
+	if not enabled then
+		-- не накапливаем устаревшую дельту, пока фоллоу выключен
+		rootFollowState[rig] = ikRootOf(rig) and ikRootOf(rig).CFrame or nil
+	end
+	return true
+end
+
+function module.GetIkRootFollow(rig)
+	local ikModel = ikModelOf(rig)
+	return ikRootFollowEnabled(ikModel)
+end
+
+-- Все IK-части рига (для GUI: прозрачность / размер / форма / solo)
+function module.GetControlParts(rig)
+	local list = {}
+	local ikModel = ikModelOf(rig)
+	if not ikModel then
+		return list
+	end
+	for _, desc in ipairs(ikModel:GetDescendants()) do
+		if desc:IsA("BasePart") and desc:GetAttribute("IKControl") == true then
+			table.insert(list, desc)
+		end
+	end
+	return list
+end
+
+-- ============================================================
+-- Реестр своих цепочек (Config.CustomChains + сценные, созданные через панель)
+-- ============================================================
+local CUSTOM_CHAIN_NAME_PATTERN = "[/\\:%c]" -- запрещённые символы в имени цепочки
+
+local function normalizeCustomChainDef(def)
+	if type(def) ~= "table" then
+		return nil, "цепочка должна быть таблицей"
+	end
+	local name = def.Name or def.Target
+	if type(name) ~= "string" or name == "" then
+		return nil, "укажи имя цепочки (Name) или Target"
+	end
+	if name:find(CUSTOM_CHAIN_NAME_PATTERN) then
+		return nil, "имя цепочки '" .. name .. "': нельзя использовать / \\ : и управляющие символы"
+	end
+	if #name > 60 then
+		return nil, "имя цепочки слишком длинное (макс. 60 символов)"
+	end
+	if type(def.Root) ~= "string" or def.Root == "" then
+		return nil, "укажи кость Root (имя корневой кости)"
+	end
+	if type(def.Mid) ~= "string" or def.Mid == "" then
+		return nil, "укажи кость Mid (имя второй кости)"
+	end
+	if type(def.Target) ~= "string" or def.Target == "" then
+		return nil, "укажи Target (имя таргета)"
+	end
+	if def.Pole ~= nil and (type(def.Pole) ~= "string" or def.Pole == "") then
+		return nil, "Pole должен быть строкой (имя детали) или отсутствовать (чисто таргет)"
+	end
+	local names = { def.Target, def.Pole, def.RootControl }
+	local seenNames = {}
+	for _, value in ipairs(names) do
+		if value then
+			if seenNames[value] then
+				return nil, "имена Target/Pole/RootControl должны быть разными ('" .. value .. "')"
+			end
+			seenNames[value] = true
+		end
+	end
+
+	-- Color3 в JSON не кодируется — храним как "#RRGGBB"
+	local function colorToJson(value)
+		if typeof(value) == "Color3" then
+			return "#" .. value:ToHex()
+		end
+		return value
+	end
+
+	return {
+		Name = name,
+		Root = def.Root,
+		Mid = def.Mid,
+		End = def.End,
+		Mesh = def.Mesh,
+		Target = def.Target,
+		Pole = def.Pole,
+		RootControl = (type(def.RootControl) == "string" and def.RootControl ~= "") and def.RootControl or nil,
+		Anchor = def.Anchor,
+		BendSign = tonumber(def.BendSign),
+		Length = tonumber(def.Length),
+		Color = colorToJson(def.Color),
+		PoleColor = colorToJson(def.PoleColor),
+		RootColor = colorToJson(def.RootColor),
+		Shape = def.Shape,
+		Size = tonumber(def.Size),
+		Transparency = tonumber(def.Transparency),
+	}
+end
+
+-- Создать свою цепочку на сцене: def сохраняется в атрибут "CustomChains" на rig.IK,
+-- после чего контролы создаются обычным EnsureControls (Motor6D по IkStructure).
+function module.AddCustomChain(rig, def)
+	if not rig or not rig:IsA("Model") then
+		return false, "выделен не Model"
+	end
+
+	local normalized, normErr = normalizeCustomChainDef(def)
+	if not normalized then
+		return false, normErr
+	end
+
+	local root = findBone(rig, normalized.Root)
+	if not root then
+		return false, "кость Root '" .. normalized.Root .. "' не найдена в риге"
+	end
+	local mid = findBone(rig, normalized.Mid)
+	if not mid then
+		return false, "кость Mid '" .. normalized.Mid .. "' не найдена в риге"
+	end
+
+	-- Имя таргета не должно быть занято существующим объектом в rig.IK
+	local ikModel = ikModelOf(rig)
+	if ikModel and ikModel:FindFirstChild(normalized.Target) then
+		local existing = ikModel:FindFirstChild(normalized.Target)
+		if not existing:GetAttribute("IKControl") then
+			return false, "'" .. normalized.Target .. "' уже существует в rig.IK и не является IK-контролом"
+		end
+	end
+	if normalized.Pole and ikModel and ikModel:FindFirstChild(normalized.Pole) then
+		local existing = ikModel:FindFirstChild(normalized.Pole)
+		if not existing:GetAttribute("IKControl") then
+			return false, "'" .. normalized.Pole .. "' уже существует в rig.IK и не является IK-контролом"
+		end
+	end
+	if normalized.RootControl and ikModel and ikModel:FindFirstChild(normalized.RootControl) then
+		local existing = ikModel:FindFirstChild(normalized.RootControl)
+		if not existing:GetAttribute("IKControl") then
+			return false, "'" .. normalized.RootControl .. "' уже существует в rig.IK и не является IK-контролом"
+		end
+	end
+
+	local scene = readSceneChains(rig)
+	local targetExists, nameExists = false, false
+	for _, entry in ipairs(scene) do
+		if entry.Target == normalized.Target then targetExists = true end
+		if entry.Name == normalized.Name then nameExists = true end
+	end
+	if targetExists then
+		return false, "цепочка с таргетом '" .. normalized.Target .. "' уже есть"
+	end
+	if nameExists then
+		return false, "цепочка с именем '" .. normalized.Name .. "' уже есть"
+	end
+	-- Конфигные имена тоже не должны пересекаться
+	local config = GetConfig(rig)
+	if type(config.CustomChains) == "table" then
+		for _, entry in ipairs(config.CustomChains) do
+			if type(entry) == "table" and (entry.Target == normalized.Target or entry.Name == normalized.Name) then
+				return false, "имя/таргет заняты цепочкой из Config.CustomChains ('" .. tostring(entry.Name or entry.Target) .. "')"
+			end
+		end
+	end
+
+	table.insert(scene, normalized)
+
+	local ok, writeErr = writeSceneChains(rig, scene)
+	if not ok then
+		return false, writeErr
+	end
+
+	local controlsOk, controlsMsg = module.EnsureControls(rig)
+	if not controlsOk then
+		-- откатываем сохранённую дефиницию, чтобы не оставлять мусор
+		table.remove(scene)
+		pcall(writeSceneChains, rig, scene)
+		return false, controlsMsg
+	end
+
+	return true, "цепочка '" .. normalized.Name .. "' создана"
+end
+
+-- Удалить свою цепочку. Конфигные (Config.CustomChains) удаляются только из конфига;
+-- сценные (из панели) удаляются полностью вместе с контролами.
+function module.RemoveCustomChain(rig, name)
+	if not rig or not name then
+		return false, "не указано имя цепочки"
+	end
+
+	local config = GetConfig(rig)
+	if type(config.CustomChains) == "table" then
+		for _, entry in ipairs(config.CustomChains) do
+			if type(entry) == "table" and (entry.Name == name or entry.Target == name) then
+				return false, "цепочка '" .. name .. "' описана в Config рига — удали её из конфига"
+			end
+		end
+	end
+
+	local scene = readSceneChains(rig)
+	local foundIndex = nil
+	for index, entry in ipairs(scene) do
+		if entry.Name == name or entry.Target == name then
+			foundIndex = index
+			break
+		end
+	end
+	if not foundIndex then
+		return false, "сценная цепочка '" .. tostring(name) .. "' не найдена"
+	end
+
+	local entry = table.remove(scene, foundIndex)
+	writeSceneChains(rig, scene)
+
+	-- Удаляем созданные части и их Motor6D
+	local removed = 0
+	local ikModel = ikModelOf(rig)
+	if ikModel then
+		for _, partName in ipairs({ entry.Target, entry.Pole, entry.RootControl }) do
+			if type(partName) == "string" and partName ~= "" then
+				local part = ikModel:FindFirstChild(partName)
+				if part then
+					for _, descendant in ipairs(ikModel:GetDescendants()) do
+						if (descendant:IsA("Motor6D") or descendant:IsA("Weld") or descendant:IsA("WeldConstraint")) and descendant.Part1 == part then
+							descendant:Destroy()
+						end
+					end
+					part:Destroy()
+					removed += 1
+				end
+			end
+		end
+	end
+
+	module.Rebind(rig)
+	return true, "цепочка '" .. tostring(name) .. "' удалена (" .. removed .. " частей)"
+end
+
+-- Список своих цепочек рига (для панели): { Name, Target, Pole, RootControl, Scene }
+function module.GetCustomChains(rig)
+	local list = {}
+	local meta = module.Bind(rig)
+	if not meta then
+		return list
+	end
+	for _, chain in ipairs(meta.Custom or {}) do
+		table.insert(list, {
+			Name = chain.CustomName or chain.Side,
+			Target = chain.Config.Target,
+			Pole = chain.Config.Pole,
+			RootControl = chain.Config.RootControl,
+			Scene = chain.Config._Scene == true,
+		})
+	end
+	return list
+end
+
+-- ============================================================
+-- SolveRig: Спина -> DK -> Голова -> Ноги и Руки -> Свои цепочки
 -- ============================================================
 function module.SolveRig(rig)
 	local meta = module.Bind(rig)
@@ -2278,6 +3208,9 @@ function module.SolveRig(rig)
 	end
 
 	meta.Deltas = {}
+
+	-- 0. Фантомный IK ROOT: если его сдвинули — переносим дельту на все IK-части
+	pcall(applyIkRootFollow, rig)
 
 	-- 1. Спина (заполняет meta.Deltas для TorsoBoneRoot .. TorsoBoneNeck)
 	if meta.Spine then

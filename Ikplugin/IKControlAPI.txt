@@ -1,0 +1,394 @@
+--!nonstrict
+--[[
+    Utils / IKControlAPI  1.0.0-api
+
+    ЕДИНАЯ ТОЧКА УПРАВЛЕНИЯ ИЗ КОДА.
+    Спину, голову, руки, ноги НЕ переписываем — они работают как работали. Адаптеры читают контролы
+    (обычные BasePart внутри рига) каждый кадр. Этот модуль даёт удобный способ двигать эти контролы
+    из любого скрипта и (в игре) запускать общий цикл решения.
+
+    ИСПОЛЬЗОВАНИЕ
+        local IK = require(path.IKControlAPI)
+        IK.Start(rig)                                         -- цикл решения (в плагине это делает IKToggle)
+
+        IK.SetControl(rig, "LeftFoot", CFrame.new(0, 1, -2))  -- мировой CFrame
+        IK.SetControlOffset(rig, "Head", CFrame.Angles(0, math.rad(25), 0))   -- от родного места
+        IK.MoveControl(rig, "RightHand", targetCF, 0.4)       -- с твином
+        IK.ResetControl(rig, "RightHand")
+
+        IK.AttachBone(rig, "TailBone.002", { RelativeTo = "Parent" })
+        IK.SetBoneOffset(rig, "TailBone.002", CFrame.new(0, 0.3, 0))
+
+    ИМЕНА КОНТРОЛОВ
+        Можно писать реальное имя Part ("SpineTarget", "RightLegRootControl" ...) либо алиас
+        (IK.Aliases): Pelvis, Neck, Lumbar, Head, LeftFoot, RightFoot, LeftHand, RightHand, ...
+        Алиасы — списки кандидатов, берётся первое найденное имя. Дополняй IK.Aliases под свой риг.
+]]
+
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+
+local API = {}
+API.Version = "1.0.0-api"
+
+-- порядок решения важен: спина -> ноги/руки -> IKAttach -> кости-хэндлы
+API.Order = { "BoneSpineAdapter", "BoneLegAdapter", "IKAttach", "IKBoneHandle" }
+
+API.Aliases = {
+	Root = { "RootController", "RootControl" },
+	Pelvis = { "SpineBaseControl" },
+	SpineBase = { "SpineBaseControl" },
+	Lumbar = { "SpineLumbarControl" },
+	Neck = { "SpineTarget" },
+	Chest = { "SpineTarget" },
+	Head = { "HeadControl" },
+
+	LeftHip = { "LeftLegRootControl", "LeftLegRoot" },
+	RightHip = { "RightLegRootControl", "RightLegRoot" },
+	LeftFoot = { "LeftLegTarget", "LeftFootTarget", "LeftLegTargetControl" },
+	RightFoot = { "RightLegTarget", "RightFootTarget", "RightLegTargetControl" },
+
+	LeftShoulder = { "LeftArmRootControl", "LeftArmRoot" },
+	RightShoulder = { "RightArmRootControl", "RightArmRoot" },
+	LeftHand = { "LeftArmTarget", "LeftHandTarget", "LeftArmTargetControl" },
+	RightHand = { "RightArmTarget", "RightHandTarget", "RightArmTargetControl" },
+}
+
+local running = setmetatable({}, { __mode = "k" })
+local homes = setmetatable({}, { __mode = "k" })
+local warned = {}
+
+local function warnOnce(message)
+	if warned[message] then
+		return
+	end
+	warned[message] = true
+	warn("[IKControlAPI] " .. tostring(message))
+end
+
+-- ============================================================
+-- Поиск модулей (плагин: shared._IKRigGlobal.utils; игра: соседние ModuleScript)
+-- ============================================================
+local cache = {}
+
+local function util(name)
+	if cache[name] then
+		return cache[name]
+	end
+
+	local global = shared._IKRigGlobal
+	if global and global.utils and global.utils[name] then
+		cache[name] = global.utils[name]
+		return cache[name]
+	end
+
+	local parent = script.Parent
+	local sibling = parent and parent:FindFirstChild(name)
+	if sibling and sibling:IsA("ModuleScript") then
+		local ok, result = pcall(require, sibling)
+		if ok then
+			cache[name] = result
+			return result
+		end
+		warnOnce("require " .. name .. " failed: " .. tostring(result))
+	end
+
+	return nil
+end
+
+function API.Bones()
+	return util("IKBoneHandle")
+end
+
+local function each(method, rig)
+	for _, name in API.Order do
+		local module = util(name)
+		if module and type(module[method]) == "function" then
+			local ok, err = pcall(module[method], rig)
+			if not ok then
+				warnOnce(name .. "." .. method .. ": " .. tostring(err))
+			end
+		end
+	end
+end
+
+local function getRoot(rig)
+	local humanoid = rig:FindFirstChildOfClass("Humanoid")
+	if humanoid and humanoid.RootPart then
+		return humanoid.RootPart
+	end
+	return rig.PrimaryPart or rig:FindFirstChildWhichIsA("BasePart", true)
+end
+
+-- ============================================================
+-- Риг
+-- ============================================================
+function API.FindRig(inst)
+	local model = inst:IsA("Model") and inst or inst:FindFirstAncestorOfClass("Model")
+	while model do
+		if model:FindFirstChildOfClass("Humanoid") then
+			return model
+		end
+		model = model:FindFirstAncestorOfClass("Model")
+	end
+	return nil
+end
+
+-- ============================================================
+-- Жизненный цикл
+-- ============================================================
+function API.Bind(rig)
+	API.CaptureHomes(rig)
+	each("Bind", rig)
+end
+
+function API.Solve(rig)
+	each("SolveRig", rig)
+end
+
+function API.Restore(rig)
+	each("Restore", rig)
+end
+
+function API.GetSample(rig)
+	local sample = {}
+	for _, name in API.Order do
+		local module = util(name)
+		if module and type(module.GetSample) == "function" then
+			local ok, result = pcall(module.GetSample, rig)
+			if ok and type(result) == "table" then
+				for key, value in result do
+					sample[key] = value
+				end
+			end
+		end
+	end
+	return sample
+end
+
+-- свой цикл решения (для игры; в плагине решает IKToggle)
+function API.Start(rig)
+	if running[rig] then
+		return
+	end
+
+	API.Bind(rig)
+
+	local event = RunService:IsClient() and RunService.PreRender or RunService.Heartbeat
+	running[rig] = event:Connect(function()
+		API.Solve(rig)
+	end)
+end
+
+function API.Stop(rig, keepPose)
+	local connection = running[rig]
+	if connection then
+		connection:Disconnect()
+		running[rig] = nil
+	end
+	if not keepPose then
+		API.Restore(rig)
+	end
+end
+
+function API.IsRunning(rig)
+	return running[rig] ~= nil
+end
+
+-- ============================================================
+-- Контролы спины / головы / рук / ног
+-- ============================================================
+function API.GetControl(rig, name)
+	local direct = rig:FindFirstChild(name)
+	if direct and direct:IsA("BasePart") then
+		return direct
+	end
+
+	local candidates = API.Aliases[name]
+	if candidates then
+		for _, candidate in candidates do
+			local part = rig:FindFirstChild(candidate)
+			if part and part:IsA("BasePart") then
+				return part
+			end
+		end
+	end
+
+	warnOnce("контрол не найден: " .. tostring(name))
+	return nil
+end
+
+function API.ListControls(rig)
+	local list = {}
+	for _, child in rig:GetChildren() do
+		if child:IsA("BasePart") and child:FindFirstChild("IKLabel") and not child:FindFirstChild("IKBone") then
+			table.insert(list, child.Name)
+		end
+	end
+	table.sort(list)
+	return list
+end
+
+-- запомнить родное положение всех контролов (вызывается в Bind/Start; можно вручную)
+function API.CaptureHomes(rig, force)
+	local map = homes[rig]
+	if not map then
+		map = {}
+		homes[rig] = map
+	end
+	for _, child in rig:GetChildren() do
+		if child:IsA("BasePart") and child:FindFirstChild("IKLabel") and (force or not map[child]) then
+			map[child] = child.CFrame
+		end
+	end
+end
+
+function API.SetHome(rig, name, cf)
+	local part = API.GetControl(rig, name)
+	if part then
+		homes[rig] = homes[rig] or {}
+		homes[rig][part] = cf or part.CFrame
+	end
+end
+
+function API.GetHome(rig, name)
+	local part = API.GetControl(rig, name)
+	if not part then
+		return nil
+	end
+	API.CaptureHomes(rig)
+	return homes[rig][part] or part.CFrame
+end
+
+function API.SetControl(rig, name, worldCFrame)
+	local part = API.GetControl(rig, name)
+	if part then
+		part.CFrame = worldCFrame
+		return true
+	end
+	return false
+end
+
+function API.GetControlCFrame(rig, name)
+	local part = API.GetControl(rig, name)
+	return part and part.CFrame or nil
+end
+
+function API.SetControlPosition(rig, name, position)
+	local part = API.GetControl(rig, name)
+	if part then
+		part.CFrame = CFrame.new(position) * (part.CFrame - part.CFrame.Position)
+		return true
+	end
+	return false
+end
+
+-- смещение от родного места (в осях родного места)
+function API.SetControlOffset(rig, name, offset)
+	local home = API.GetHome(rig, name)
+	if home then
+		return API.SetControl(rig, name, home * offset)
+	end
+	return false
+end
+
+-- CFrame относительно корня рига (удобно, когда персонаж ходит)
+function API.SetControlLocal(rig, name, localCFrame)
+	local root = getRoot(rig)
+	if root then
+		return API.SetControl(rig, name, root.CFrame * localCFrame)
+	end
+	return false
+end
+
+function API.MoveControl(rig, name, worldCFrame, duration, style, direction)
+	local part = API.GetControl(rig, name)
+	if not part then
+		return nil
+	end
+	if not duration or duration <= 0 then
+		part.CFrame = worldCFrame
+		return nil
+	end
+	local info = TweenInfo.new(duration, style or Enum.EasingStyle.Quad, direction or Enum.EasingDirection.Out)
+	local tween = TweenService:Create(part, info, { CFrame = worldCFrame })
+	tween:Play()
+	return tween
+end
+
+function API.MoveControlOffset(rig, name, offset, duration, style, direction)
+	local home = API.GetHome(rig, name)
+	if not home then
+		return nil
+	end
+	return API.MoveControl(rig, name, home * offset, duration, style, direction)
+end
+
+function API.ResetControl(rig, name)
+	local home = API.GetHome(rig, name)
+	if home then
+		return API.SetControl(rig, name, home)
+	end
+	return false
+end
+
+function API.ResetAllControls(rig)
+	API.CaptureHomes(rig)
+	for part, cf in homes[rig] do
+		if part.Parent then
+			part.CFrame = cf
+		end
+	end
+	local bones = API.Bones()
+	if bones then
+		bones.ResetAll(rig)
+	end
+end
+
+-- ============================================================
+-- Кости-хэндлы (проброс в IKBoneHandle)
+-- ============================================================
+local function bones()
+	local module = API.Bones()
+	if not module then
+		warnOnce("IKBoneHandle не найден рядом с IKControlAPI")
+	end
+	return module
+end
+
+function API.AttachBone(rig, bone, settings)
+	local m = bones()
+	return m and m.Attach(rig, bone, settings)
+end
+
+function API.DetachBone(rig, bone, keepHandle)
+	local m = bones()
+	return m and m.Detach(rig, bone, keepHandle)
+end
+
+function API.SetBoneOffset(rig, bone, offset)
+	local m = bones()
+	return m and m.SetOffset(rig, bone, offset)
+end
+
+function API.SetBoneTarget(rig, bone, worldCFrame)
+	local m = bones()
+	return m and m.SetTarget(rig, bone, worldCFrame)
+end
+
+function API.TweenBoneOffset(rig, bone, offset, duration, style, direction)
+	local m = bones()
+	return m and m.TweenOffset(rig, bone, offset, duration, style, direction)
+end
+
+function API.SetBoneWeight(rig, bone, weight)
+	local m = bones()
+	return m and m.SetWeight(rig, bone, weight)
+end
+
+function API.ResetBone(rig, bone)
+	local m = bones()
+	return m and m.Reset(rig, bone)
+end
+
+return API

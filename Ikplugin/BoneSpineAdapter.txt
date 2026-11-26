@@ -14,7 +14,7 @@
       (Spine -> Dk -> Head -> Legs -> Arms) внутри модели rig.IK,
       и только ПОСЛЕ создания всех деталей функция applyIkStructure() привязывает их
       через Motor6D к родителям из config.IkStructure (или к HumanoidRootPart по умолчанию).
-      Благодаря этому любой контрол ног/рук/DK всегда находит SpineBaseControl / SpineTarget.
+      Благодаря эт��му любой контрол ног/рук/DK всегда находит SpineBaseControl / SpineTarget.
 ]]
 
 local module = {}
@@ -378,15 +378,15 @@ local function meshOf(bone)
 end
 
 local function findMesh(rig, bone, config)
-	local mesh = meshOf(bone)
-	if mesh then
-		return mesh
-	end
 	if config and config.Mesh then
 		local named = rig:FindFirstChild(config.Mesh, true)
 		if named and named:IsA("BasePart") then
 			return named
 		end
+	end
+	local mesh = meshOf(bone)
+	if mesh then
+		return mesh
 	end
 	return getRoot(rig)
 end
@@ -554,11 +554,15 @@ local function detectChain(rig, sideName, kind, claimed, warnings)
 	return nil, nil
 end
 
-local function findEndBone(rig, midBone, kind, config)
+local function findEndBone(rig, midBone, kind, config, minValidDist)
+	local minDist = math.max(minValidDist or 0.35, 0.25)
 	if config and config.End then
 		local explicit = findBone(rig, config.End)
-		if explicit then
-			return explicit
+		if explicit and explicit ~= midBone then
+			local d = (explicit.WorldCFrame.Position - midBone.WorldCFrame.Position).Magnitude
+			if d > 0.15 then
+				return explicit
+			end
 		end
 	end
 
@@ -569,10 +573,10 @@ local function findEndBone(rig, midBone, kind, config)
 	for _, child in midBone:GetChildren() do
 		if child:IsA("Bone") then
 			local dist = (child.WorldCFrame.Position - midBone.WorldCFrame.Position).Magnitude
-			if containsAny(lower(child.Name), hints) and dist > 0.05 then
+			if containsAny(lower(child.Name), hints) and dist >= minDist * 0.6 then
 				return child
 			end
-			if dist > bestDist and dist > 0.05 then
+			if dist > bestDist and dist >= minDist then
 				best = child
 				bestDist = dist
 			end
@@ -582,7 +586,11 @@ local function findEndBone(rig, midBone, kind, config)
 	return best
 end
 
-local function estimateLength(mesh, rootPosition, midPosition, direction)
+local function estimateLength(mesh, rootPosition, midPosition, direction, l1Fallback)
+	local minExpected = math.max((l1Fallback or 1.0) * 0.65, 0.35)
+	if not mesh then
+		return l1Fallback or 1.0
+	end
 	local localAxis = mesh.CFrame:VectorToObjectSpace(direction)
 	local half = (
 		math.abs(localAxis.X) * mesh.Size.X
@@ -593,8 +601,15 @@ local function estimateLength(mesh, rootPosition, midPosition, direction)
 	local centerProjection = (mesh.CFrame.Position - rootPosition):Dot(direction)
 	local midProjection = (midPosition - rootPosition):Dot(direction)
 	local farProjection = centerProjection + half
+	local estimated = farProjection - midProjection
 
-	return math.max(farProjection - midProjection, 0.2)
+	-- Если меш оказался выше колена (например Torso/HRP) или дал слишком маленькую длину (< 65% от бедра L1),
+	-- используем длину бедра L1, чтобы таргет гарантированно ставился на щиколотку, а не в колено!
+	if estimated < minExpected then
+		return l1Fallback or math.max(midProjection, 1.0)
+	end
+
+	return estimated
 end
 
 local function restRootWorld(chain)
@@ -872,6 +887,16 @@ local function bindLimb(rig, meta, sideName, kind, claimed)
 	local root = findBone(rig, config.Root)
 	local mid = findBone(rig, config.Mid)
 
+	-- Поддержка обоих вариантов именования правой/левой ноги (RightBoneRoot и RightLegBoneRoot)
+	if kind == "Leg" then
+		if not root then
+			root = findBone(rig, sideName .. "LegBoneRoot") or findBone(rig, sideName .. "BoneRoot")
+		end
+		if not mid then
+			mid = findBone(rig, sideName .. "LegKnee") or findBone(rig, sideName .. "BoneKnee")
+		end
+	end
+
 	if (not root or not mid) and CFG.AutoDetect then
 		local detectedRoot, detectedMid = detectChain(rig, sideName, kind, claimed, warnings)
 		root = root or detectedRoot
@@ -896,26 +921,31 @@ local function bindLimb(rig, meta, sideName, kind, claimed)
 	root.Transform = CFrame.new()
 	mid.Transform = CFrame.new()
 
-	local rootWorld = root.WorldCFrame
-	local midWorld = mid.WorldCFrame
+	-- Вычисляем чистую rest-позу через localRest (без влияния Transform родительских костей)
+	local rootWorld = mesh.CFrame * localRest(root, mesh)
+	local midWorld = mesh.CFrame * localRest(mid, mesh)
 	local rootPosition = rootWorld.Position
 	local midPosition = midWorld.Position
 	local l1 = (midPosition - rootPosition).Magnitude
 
-	local endBone = findEndBone(rig, mid, kind, config)
+	local endBone = findEndBone(rig, mid, kind, config, l1 * 0.5)
 	local endPosition
 	local l2
+	local dir = unit(midPosition - rootPosition) or -Vector3.yAxis
 
 	if config.Length and config.Length > 0.05 then
-		local dir = unit(midPosition - rootPosition) or -Vector3.yAxis
 		l2 = config.Length
 		endPosition = midPosition + dir * l2
 	elseif endBone then
-		endPosition = endBone.WorldCFrame.Position
+		local endWorld = mesh.CFrame * localRest(endBone, mesh)
+		endPosition = endWorld.Position
 		l2 = (endPosition - midPosition).Magnitude
+		if l2 < l1 * 0.55 then
+			l2 = estimateLength(mesh, rootPosition, midPosition, dir, l1)
+			endPosition = midPosition + dir * l2
+		end
 	else
-		local dir = unit(midPosition - rootPosition) or -Vector3.yAxis
-		l2 = estimateLength(mesh, rootPosition, midPosition, dir)
+		l2 = estimateLength(mesh, rootPosition, midPosition, dir, l1)
 		endPosition = midPosition + dir * l2
 	end
 
@@ -1460,6 +1490,12 @@ function module.EnsureControls(rig)
 			Enum.PartType.Ball
 		)
 		if not targetPart then return false, targetErr end
+		-- Авто-починка: если старый таргет в rig.IK застрял в районе колена, переносим его на щиколотку
+		local midWorldPos = chain.Mesh.CFrame:PointToWorldSpace(chain.LocalMid)
+		if (targetPart.Position - midWorldPos).Magnitude < chain.L1 * 0.45 then
+			targetPart.CFrame = CFrame.new(limbRest.Target)
+			allControlEntries[#allControlEntries].IsNew = true
+		end
 		chain.Target = targetPart
 
 		local polePart, poleErr = make(
@@ -2290,6 +2326,50 @@ function module.GetHeadMotor(rig)
 		return meta.Head.Motor, meta.Head.Part
 	end
 	return nil, nil
+end
+
+-- Дополнительные методы совместимости для старого Utils/Rig.lua и Utils/IkAutoSetup.lua
+function module.GetRestPoints(rig)
+	local points = {}
+	local meta = module.Bind(rig)
+	if not meta then return points end
+	for side, chain in pairs(meta.Legs) do
+		local rest = restLimbPositions(rig, chain)
+		points[side] = {
+			Hip = rest.Root,
+			Knee = chain.Mesh.CFrame:PointToWorldSpace(chain.LocalMid),
+			Ankle = rest.Target,
+		}
+	end
+	return points
+end
+
+function module.GetSideParts(rig)
+	local meta = module.Bind(rig)
+	return {
+		LeftLeg = meta and meta.Legs.Left and meta.Legs.Left.Mesh or nil,
+		RightLeg = meta and meta.Legs.Right and meta.Legs.Right.Mesh or nil,
+	}
+end
+
+function module.GetTorso(rig)
+	local meta = module.Bind(rig)
+	if meta and meta.Spine and meta.Spine.Mesh then
+		return meta.Spine.Mesh
+	end
+	return rig:FindFirstChild("Torso") or rig:FindFirstChild("LowerTorso") or getRoot(rig)
+end
+
+function module.GetHipOffsets(rig)
+	local rootPart = getRoot(rig)
+	local points = module.GetRestPoints(rig)
+	local rightHip = points.Right and rootPart and rootPart.CFrame:PointToObjectSpace(points.Right.Hip) or Vector3.new(0.5, -1, 0)
+	local leftHip = points.Left and rootPart and rootPart.CFrame:PointToObjectSpace(points.Left.Hip) or Vector3.new(-0.5, -1, 0)
+	return { Right = rightHip, Left = leftHip }
+end
+
+function module.PrintReport(rig)
+	return true
 end
 
 -- Регистрируем также как BoneLegAdapter в глобальной таблице плагина для совместимости

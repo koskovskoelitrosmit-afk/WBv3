@@ -21,10 +21,11 @@
       Благодаря этому любой контрол ног/рук/DK/свой всегда находит SpineBaseControl / SpineTarget.
       Иерархия своих цепочек прописывается в том же Config.IkStructure по имени Part'а.
 
-    ФАНТОМНЫЙ ТОРС (IK Root):
+    ФАНТОМНЫЙ ТОРС (IK Root) — ИЕРАРХИЯ:
       Модель rig.IK создаётся с клоном HumanoidRootPart (видимый неоновый "IK ROOT").
-      Контролы — части тела персонажа, поэтому при повороте IK ROOT на 180°
-      ВСЕ IK-части сдвигаются вместе с ним (дельта применяется каждый кадр,
+      Все IK-части (спина, ноги, руки, свои цепочки, корни) — ДЕТИ этой одной Part:
+      в Explorer одна часть «IK ROOT» содержит весь набор контролов.
+      Поворот/сдвиг IK ROOT уносит весь набор (дельта применяется каждый кадр,
       отключается атрибутом rig.IK "RootFollow" = false или чекбоксом в IK-панели).
 
     НАСТРОЙКА ВИДА IK-ЧАСТЕЙ (Config.Appearance в конфиге рига):
@@ -660,6 +661,33 @@ local function localRest(bone, mesh)
 	return cf
 end
 
+-- Рекурсивный поиск контрола внутри модели IK (контролы — дети фантомного IK ROOT)
+local function findDeep(model, name, className)
+	if not model or not name then
+		return nil
+	end
+	local function match(obj)
+		if obj.Name ~= name then
+			return false
+		end
+		if className and not obj:IsA(className) then
+			return false
+		end
+		return true
+	end
+	-- прямой ребёнок — приоритетно
+	local direct = model:FindFirstChild(name)
+	if direct and match(direct) then
+		return direct
+	end
+	for _, obj in ipairs(model:GetDescendants()) do
+		if match(obj) then
+			return obj
+		end
+	end
+	return nil
+end
+
 -- Универсальный поиск контрола: ищет в rig.IK и в самом rig (работает при передаче rig или rig.IK)
 local function getControl(rig, name)
 	if not rig or not name or name == "" then
@@ -667,8 +695,8 @@ local function getControl(rig, name)
 	end
 	local ikModel = (rig.Name == "IK" and rig:IsA("Model")) and rig or rig:FindFirstChild("IK")
 	if ikModel then
-		local part = ikModel:FindFirstChild(name)
-		if part and part:IsA("BasePart") then
+		local part = findDeep(ikModel, name, "BasePart")
+		if part then
 			return part
 		end
 	end
@@ -1747,13 +1775,34 @@ local function styleIkRoot(ikModel)
 		label.TextColor3 = Color3.fromRGB(255, 190, 120)
 		label.TextStrokeColor3 = Color3.new()
 		label.TextStrokeTransparency = 0.4
-		label.Text = "IK ROOT (крути меня)"
+		label.Text = "IK ROOT — все IK-части внутри меня"
 		label.Parent = billboard
 
 		billboard.Parent = ikRoot
 	end
 
 	return ikRoot
+end
+
+-- ИЕРАРХИЯ: все IK-части — ДЕТИ фантомного IK ROOT (одной Part внутри rig.IK).
+-- Так в Explorer получается одна часть «IK ROOT», в которой лежит весь набор контролов;
+-- поворот/сдвиг IK ROOT уносит все части (дельту применяет applyIkRootFollow каждый кадр,
+-- отключается атрибутом rig.IK "RootFollow" = false или чекбоксом в панели IK).
+local function nestControlsIntoRoot(ikModel)
+	if not ikModel then
+		return
+	end
+	local ikRoot = (ikModel.PrimaryPart and ikModel.PrimaryPart:IsA("BasePart")) and ikModel.PrimaryPart or findPartBySuffix(ikModel, "HumanoidRootPart")
+	if not ikRoot then
+		return
+	end
+	for _, desc in ipairs(ikModel:GetDescendants()) do
+		if desc:IsA("BasePart") and desc ~= ikRoot and desc:GetAttribute("IKControl") == true then
+			if desc.Parent ~= ikRoot then
+				desc.Parent = ikRoot
+			end
+		end
+	end
 end
 
 getOrCreateIkModel = function(rig)
@@ -1840,7 +1889,7 @@ ensureControlPart = function(rig, ikModel, name, cframe, color, size, shape, tra
 		resolvedShape = Enum.PartType.Ball
 	end
 
-	local existing = ikModel:FindFirstChild(name)
+	local existing = findDeep(ikModel, name, "BasePart") or findDeep(ikModel, name)
 	if existing then
 		if not existing:IsA("BasePart") then
 			return nil, name .. " занято объектом " .. existing.ClassName
@@ -1915,7 +1964,7 @@ applyIkStructure = function(rig, ikModel, entries)
 			local parentPart = nil
 
 			if parentName and parentName ~= "" then
-				parentPart = ikModel:FindFirstChild(parentName) or findPartBySuffix(ikModel, parentName)
+				parentPart = findDeep(ikModel, parentName, "BasePart") or findPartBySuffix(ikModel, parentName)
 				if not parentPart then
 					warn(string.format(
 						"[BoneSpineAdapter] IkStructure: родитель '%s' для '%s' не найден в rig.IK, привязываю к HumanoidRootPart",
@@ -2103,6 +2152,9 @@ function module.EnsureControls(rig)
 	-- 6. Второй проход: привязываем Motor6D для всех контролов по config.IkStructure
 	-- (теперь SpineBaseControl и все остальные родители 100% существуют в rig.IK!)
 	applyIkStructure(rig, ikModel, allControlEntries)
+
+	-- 7. Иерархия: все IK-части — дети фантомного IK ROOT (одна часть держит весь набор)
+	nestControlsIntoRoot(ikModel)
 
 	local tag = CFG.Tag
 	if shared._IKRigGlobal and shared._IKRigGlobal.IKRig_Tag then
@@ -3065,20 +3117,20 @@ function module.AddCustomChain(rig, def)
 
 	-- Имя таргета не должно быть занято существующим объектом в rig.IK
 	local ikModel = ikModelOf(rig)
-	if ikModel and ikModel:FindFirstChild(normalized.Target) then
-		local existing = ikModel:FindFirstChild(normalized.Target)
+	if ikModel and findDeep(ikModel, normalized.Target) then
+		local existing = findDeep(ikModel, normalized.Target)
 		if not existing:GetAttribute("IKControl") then
 			return false, "'" .. normalized.Target .. "' уже существует в rig.IK и не является IK-контролом"
 		end
 	end
-	if normalized.Pole and ikModel and ikModel:FindFirstChild(normalized.Pole) then
-		local existing = ikModel:FindFirstChild(normalized.Pole)
+	if normalized.Pole and ikModel and findDeep(ikModel, normalized.Pole) then
+		local existing = findDeep(ikModel, normalized.Pole)
 		if not existing:GetAttribute("IKControl") then
 			return false, "'" .. normalized.Pole .. "' уже существует в rig.IK и не является IK-контролом"
 		end
 	end
-	if normalized.RootControl and ikModel and ikModel:FindFirstChild(normalized.RootControl) then
-		local existing = ikModel:FindFirstChild(normalized.RootControl)
+	if normalized.RootControl and ikModel and findDeep(ikModel, normalized.RootControl) then
+		local existing = findDeep(ikModel, normalized.RootControl)
 		if not existing:GetAttribute("IKControl") then
 			return false, "'" .. normalized.RootControl .. "' уже существует в rig.IK и не является IK-контролом"
 		end
@@ -3161,7 +3213,7 @@ function module.RemoveCustomChain(rig, name)
 	if ikModel then
 		for _, partName in ipairs({ entry.Target, entry.Pole, entry.RootControl }) do
 			if type(partName) == "string" and partName ~= "" then
-				local part = ikModel:FindFirstChild(partName)
+				local part = findDeep(ikModel, partName, "BasePart")
 				if part then
 					for _, descendant in ipairs(ikModel:GetDescendants()) do
 						if (descendant:IsA("Motor6D") or descendant:IsA("Weld") or descendant:IsA("WeldConstraint")) and descendant.Part1 == part then

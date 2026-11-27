@@ -11,8 +11,8 @@
       • Форма IK-частей: Auto / Ball / Block / Cylinder (атрибут IKShape на rig.IK)
       • «Показывать только перетаскиваемую часть»: пока зажата IK-часть мышью —
         все остальные IK-части скрыты (фокус-режим)
-      • Фантомный IK ROOT: выровнять по HumanoidRootPart + переключатель
-        «Двигать все IK-части вместе с IK ROOT» (атрибут RootFollow)
+      • Фантомный IK ROOT: все IK-части — иерархические ДЕТИ одной Part "IK ROOT";
+        поворот/сдвиг её уносит весь набор (атрибут RootFollow), плюс выравнивание по HumanoidRootPart
       • Свои IK-цепочки ПРЯМО НА СЦЕНЕ: форма создания (Root+Mid[+End], Target,
         [Pole], [RootControl], [Anchor]) и список существующих цепочек с удалением
         сценных (Config-цепочки показаны, но удаляются только из конфига)
@@ -30,6 +30,33 @@ local CoreGui = game:GetService("CoreGui")
 local global = shared._IKRigGlobal
 
 local Panel = {}
+
+-- Мышь редактора плагина (plugin:GetMouse()): в режиме редактирования Studio именно она
+-- знает, на какой детали стоит курсор (mouse.Target). События BasePart.MouseButton1Down
+-- в редакторе не срабатывают, поэтому фокус-режим слушает мышь редактора.
+local mouseObject = nil
+local mouseTried = false
+local function getMouse()
+	if mouseObject or mouseTried then
+		return mouseObject
+	end
+	mouseTried = true
+	pcall(function()
+		if global and global.mouse and global.mouse.Button1Down then
+			mouseObject = global.mouse
+			return
+		end
+		if global and global.plugin and global.plugin.GetMouse then
+			local ok, m = pcall(function()
+				return global.plugin:GetMouse()
+			end)
+			if ok and m then
+				mouseObject = m
+			end
+		end
+	end)
+	return mouseObject
+end
 
 -- ============================================================
 -- Настройки внешнего вида панели
@@ -456,6 +483,10 @@ local function focusOff()
 	setAllControlsVisible(true, nil)
 end
 
+local function isIkPart(inst)
+	return inst and inst:IsA("BasePart") and inst:GetAttribute("IKControl") == true
+end
+
 local function refreshDragConnections()
 	-- пере-собираем подключения: части могли быть пересозданы
 	for _, conn in ipairs(dragConnections) do
@@ -467,6 +498,25 @@ local function refreshDragConnections()
 	if not focusMode then
 		return
 	end
+
+	local mouse = getMouse()
+	if mouse and mouse.Button1Down then
+		-- Основной путь: мышь редактора, mouse.Target = деталь, на которую нажали
+		pcall(function()
+			dragConnections[#dragConnections + 1] = mouse.Button1Down:Connect(function()
+				local target = mouse.Target
+				if isIkPart(target) then
+					focusOn(target)
+				end
+			end)
+			dragConnections[#dragConnections + 1] = mouse.Button1Up:Connect(function()
+				focusOff()
+			end)
+		end)
+		return
+	end
+
+	-- Запасной путь: события BasePart (работают не везде, но лучше, чем ничего)
 	eachActiveRig(function(rig)
 		for _, part in ipairs(adapter().GetControlParts(rig)) do
 			pcall(function()
@@ -775,7 +825,7 @@ local function create()
 
 	-- ==================== Секция: Фантомный IK ROOT ====================
 	local rootSection = makeSection(content, "Фантомный IK ROOT", 7)
-	followCheckbox = makeCheckbox(rootSection, "Двигать все IK-части вместе с IK ROOT", true, function(v)
+	followCheckbox = makeCheckbox(rootSection, "IK ROOT переносит все IK-части (сдвиг + поворот)", true, function(v)
 		eachActiveRig(function(rig)
 			if adapter() and adapter().SetIkRootFollow then
 				adapter().SetIkRootFollow(rig, v)

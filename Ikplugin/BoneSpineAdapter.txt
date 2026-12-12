@@ -3453,9 +3453,11 @@ local function solveSingles(rig, meta)
 					else
 						swing = CFrame.fromAxisAngle(axis.Unit, math.acos(dot))
 					end
-					local posedWorld = swing * restCF
-					local desiredLocal = parentCF:Inverse() * posedWorld
-					bone.Transform = bone.CFrame:Inverse() * desiredLocal
+					--Swing применяем вокруг собственного origin кости:
+					--  Transform = конjugация swing в локальную систему покоя (только поворот,
+					--  как rootRotation в solveLimbChain) — кость не смещается, только крутится.
+					local restRot = restCF.Rotation
+					bone.Transform = restRot:Inverse() * swing * restRot
 				end
 			end
 		end

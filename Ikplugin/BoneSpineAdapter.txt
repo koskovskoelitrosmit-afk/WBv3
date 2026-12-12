@@ -2814,14 +2814,9 @@ local function solveSpine(rig, meta)
 		targetRotation = targetControl.CFrame.Rotation * mcRotation:Inverse()
 	end
 
-	local bulge = Vector3.zero
-
-	if lumbarControl then
-		local offset = lumbarControl.Position - R[sp.LumbarIndex]
-		if offset.Magnitude >= eps then
-			bulge = offset
-		end
-	end
+	-- bulge теперь считаем ОТНОСИТЕЛЬНО движущейся «rest-ориентированной» опоры,
+	-- которую потом используем для p[]. Иначе перенос/поворот IK ROOT ошибочно
+	-- читается как смещение поясницы и спина ломается.
 
 	local p = {}
 	p[1] = basePosition
@@ -2840,6 +2835,21 @@ local function solveSpine(rig, meta)
 	local chordRest = R[n] - R[2]
 	local chordNew = reachedTarget - base
 	local chordSwing = swing(chordRest, chordNew)
+
+	-- Поясница: смещение от «идеальной» лернутой позиции lumbar-точки,
+	-- а не от фиксированной мировой rest-точки кости.
+	local bulge = Vector3.zero
+	if lumbarControl then
+		local lumbarIndex = sp.LumbarIndex
+		local f = sp.Fractions[lumbarIndex] or 0.5
+		local restPoint = R[2] + chordRest * f
+		local deviation = R[lumbarIndex] - restPoint
+		local reference = base + chordNew * f + chordSwing:VectorToWorldSpace(deviation)
+		local offset = lumbarControl.Position - reference
+		if offset.Magnitude >= eps then
+			bulge = offset
+		end
+	end
 
 	for index = 2, n do
 		local f = sp.Fractions[index]

@@ -3444,11 +3444,60 @@ local function ikRootJointEnabled(ikModel)
 	return ikRootJointOf(ikModel) ~= nil
 end
 
+-- решает дерево Motor6D внутри rig.IK от синего HumanoidRootPart к IK ROOT и IK-частям.
+-- Формула повторяет позу Motor6D: Part1 = Part0 * C0 * Transform * C1⁻¹.
+-- После прохода фиксируем C0 для joints с Transform = identity,
+-- чтобы ручные перемещения плагина не откатывались на следующий кадр.
+local function solveIkModelJointTree(ikModel, rootPart)
+	local motorsByPart0 = {}
+	for _, desc in ipairs(ikModel:GetDescendants()) do
+		if desc:IsA("Motor6D") and desc.Part0 and desc.Part1 then
+			if desc.Part0:IsDescendantOf(ikModel) and desc.Part1:IsDescendantOf(ikModel) then
+				local list = motorsByPart0[desc.Part0]
+				if not list then
+					list = {}
+					motorsByPart0[desc.Part0] = list
+				end
+				table.insert(list, desc)
+			end
+		end
+	end
+
+	local solved = { [rootPart] = rootPart.CFrame }
+	local queue = { rootPart }
+	local head = 1
+	while head <= #queue do
+		local part = queue[head]
+		head = head + 1
+		local base = solved[part]
+		for _, motor in ipairs(motorsByPart0[part] or {}) do
+			if not solved[motor.Part1] then
+				local c1Inverse = motor.C1 and motor.C1:Inverse() or CFrame.new()
+				local world = base * motor.C0 * motor.Transform * c1Inverse
+				motor.Part1.CFrame = world
+				solved[motor.Part1] = world
+				table.insert(queue, motor.Part1)
+			end
+		end
+	end
+
+	-- Запоминаем ТЕКУЩУЮ относительную позу как новую «покой» для joints,
+	-- которые в этот момент не анимируются редактором (Transform == Identity).
+	for _, desc in ipairs(ikModel:GetDescendants()) do
+		if desc:IsA("Motor6D") and desc.Part0 and desc.Part1 and desc.Transform == CFrame.new() then
+			if desc.Part0:IsDescendantOf(ikModel) and desc.Part1:IsDescendantOf(ikModel) then
+				local c1 = desc.C1 or CFrame.new()
+				desc.C0 = desc.Part0.CFrame:Inverse() * desc.Part1.CFrame * c1
+			end
+		end
+	end
+end
+
 -- Применяет дельту тела (HumanoidRootPart) к IK ROOT, затем дельту сдвинувшегося
 -- IK ROOT — ко всем IKControl-частям. Дельта тела НИКОГДА не применяется к частям напрямую,
 -- поэтому каждая часть съезжает ровно один раз (никакого «улетания»).
--- В режиме сустава IK ROOT ставится ТЕМ ЖЕ правилом Motor6D, что и в редакторе
--- (фантом * C0 * Transform * C1⁻¹), а остальные части едут обычным каскадом.
+-- В режиме сустава всё дерево Motor6D внутри rig.IK ставится ТЕМ ЖЕ правилом Motor6D
+-- (Part1 = Part0 * C0 * Transform * C1⁻¹), как и в Animation Editor.
 -- Части при этом остаются якорными, поэтому физика не «разгоняет» набор.
 -- Части, выделенные юзером во viewport, follow-логика не трогает.
 -- Идемпотентно: сохранённые позы обновляются каждый вызов, поэтому
@@ -3496,14 +3545,17 @@ local function applyIkRootFollow(rig)
 		bodyFollowState[rig] = nil
 	end
 
-	-- В режиме сустава IK ROOT ставится ровно по формуле Motor6D
-	-- (то же правило, что в Animation Editor), дальше идёт обычный каскад.
+	-- В режиме сустава IK ROOT и все Motor6D-дочерние IK-части ставятся
+	-- ровно по формуле Motor6D (то же правило, что и в Animation Editor).
+	-- Так редактор может двигать ЛЮБУЮ IK-часть, а не только общий IK ROOT.
 	if jointMode then
-		local joint = ikRootJointOf(ikModel)
-		if joint and outerPhantom then
-			local c1Inverse = joint.C1 and joint.C1:Inverse() or CFrame.new()
-			ikRoot.CFrame = outerPhantom.CFrame * joint.C0 * joint.Transform * c1Inverse
+		if outerPhantom then
+			solveIkModelJointTree(ikModel, outerPhantom)
+		else
+			ikRoot.CFrame = ikRoot.CFrame
 		end
+		rootFollowState[rig] = ikRoot.CFrame
+		return
 	end
 
 	-- 1) КАСКАД: дельта сдвинувшегося IK ROOT — ко всем IK-частям

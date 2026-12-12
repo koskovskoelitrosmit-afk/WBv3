@@ -367,6 +367,11 @@ end
 local function stopIK(rig, restore)
 	if rig then
 		activeRigs[rig] = nil
+		-- Motor6D для «IK ROOT» создаётся вместе с набором на Toggle IK, поэтому
+		-- при выключении IK убираем его обратно и возвращаем IK ROOT в якорный режим.
+		if SpineAdapter and SpineAdapter.SetIkRootJoint then
+			pcall(SpineAdapter.SetIkRootJoint, rig, false)
+		end
 		if restore ~= false and rig.Parent then
 			if SpineAdapter then
 				pcall(SpineAdapter.Restore, rig)
@@ -444,6 +449,15 @@ local function startIK(rig)
 
 	if BoneHandle and BoneHandle.Bind then
 		pcall(BoneHandle.Bind, rig)
+	end
+
+	-- Создаём общий Motor6D сразу вместе с остальными IK-объектами:
+	-- «ik ROOT» сразу появляется как сустав для редактора анимаций.
+	if SpineAdapter and SpineAdapter.SetIkRootJoint then
+		local jointOk, jointErr = SpineAdapter.SetIkRootJoint(rig, true)
+		if not jointOk then
+			warn("[IK Toggle] Не удалось создать сустав IK ROOT: " .. tostring(jointErr))
+		end
 	end
 
 	activeRigs[rig] = true

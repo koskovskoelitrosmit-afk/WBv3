@@ -3392,6 +3392,22 @@ local function ikBodyFollowEnabled(ikModel)
 	return flag == true
 end
 
+-- Выделенным объектом может оказаться сама модель IK или объект внутри неё —
+-- в таком случае работаем с персонажем-родителем рига, а не с служебной моделью.
+local function resolveCharacterRig(rig)
+	if not rig then
+		return nil
+	end
+	local current = rig
+	while current do
+		if current.Name == "IK" and current.Parent and current.Parent:IsA("Model") then
+			return current.Parent
+		end
+		current = current.Parent
+	end
+	return rig
+end
+
 -- Motor6D-сустав, превращающий IK ROOT в сустав анимации (создаётся по кнопке/чекбоксу,
 -- см. module.SetIkRootJoint). В режиме сустава позу IK ROOT считает движок (C0/Transform),
 -- поэтому body-follow отключается — иначе Motor6D и фоллов драться за один CFrame.
@@ -3488,6 +3504,7 @@ end
 
 -- Привязка IK ROOT к позе реального HumanoidRootPart (с сохранением офсетов контролов)
 function module.ResetIkRoot(rig)
+	rig = resolveCharacterRig(rig)
 	local ikModel = ikModelOf(rig)
 	local phantom, ikRoot = ensurePhantomHierarchy(rig, ikModel)
 	local body = bodyRootOf(rig)
@@ -3565,6 +3582,7 @@ end
 -- переносит сдвиг на все IK-части каскадом (RootFollow) — поэтому набор едет за суставом.
 -- При выключении сустав удаляется, якорность фантома восстанавливается.
 function module.SetIkRootJoint(rig, enabled)
+	rig = resolveCharacterRig(rig)
 	local ikModel = ikModelOf(rig)
 	if not ikModel then
 		return false, "не найден rig.IK"
@@ -3619,6 +3637,7 @@ function module.SetIkRootJoint(rig, enabled)
 end
 
 function module.GetIkRootJoint(rig)
+	rig = resolveCharacterRig(rig)
 	local ikModel = ikModelOf(rig)
 	return ikRootJointEnabled(ikModel)
 end

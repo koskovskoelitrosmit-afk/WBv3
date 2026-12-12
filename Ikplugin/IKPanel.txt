@@ -122,7 +122,10 @@ end
 
 local function eachActiveRig(fn)
 	for _, rig in ipairs(activeRigs()) do
-		pcall(fn, rig)
+		local ok, err = pcall(fn, rig)
+		if not ok then
+			warn("[IK Panel] " .. tostring(err))
+		end
 	end
 end
 
@@ -851,7 +854,10 @@ local function create()
 	rootJointCheckbox = makeCheckbox(rootSection, "«IK ROOT» — сустав анимации (общая часть, Motor6D)", false, function(v)
 		eachActiveRig(function(rig)
 			if adapter() and adapter().SetIkRootJoint then
-				adapter().SetIkRootJoint(rig, v)
+				local ok, err = adapter().SetIkRootJoint(rig, v)
+				if not ok then
+					warn("[IK Panel] Не удалось переключить IK ROOT — сустав анимации: " .. tostring(err or "неизвестная ошибка"))
+				end
 			end
 		end)
 	end, 3, "RootJointCheckbox")

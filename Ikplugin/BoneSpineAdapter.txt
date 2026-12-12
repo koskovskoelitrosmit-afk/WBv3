@@ -32,7 +32,7 @@
       по умолчанию ВКЛ; чекбокс «IK ROOT следует за телом» в IK-панели).
       Общая анимированная часть «IK ROOT»: атрибут rig.IK "RootJoint" = true
       (чекбокс «IK ROOT — сустав анимации (Motor6D)» в IK-панели) превращает
-      внутренний IK ROOT в Motor6D-сустав между внешним фантомом и набором — в редакторе
+      внутренний IK ROOT в Motor6D-сустав между реальным HumanoidRootPart и набором — в редакторе
       анимаций появляется общая часть, её поза (Transform) и есть ключ сустава.
 
     НАСТРОЙКА ВИДА IK-ЧАСТЕЙ (Config.Appearance в конфиге рига):
@@ -277,7 +277,7 @@ local CUSTOM_CHAINS_ATTR = "CustomChains"
 local ROOT_FOLLOW_ATTR = "RootFollow"
 -- Атрибут на rig.IK: таскать ли IK ROOT (и через него — весь набор) за реальным HumanoidRootPart
 local BODY_FOLLOW_ATTR = "BodyFollow"
--- Атрибут на rig.IK: IK ROOT — сустав анимации (Motor6D между внешним фантомом и IK ROOT)
+-- Атрибут на rig.IK: IK ROOT — сустав анимации (Motor6D между HumanoidRootPart тела и IK ROOT)
 local ROOT_JOINT_ENABLED_ATTR = "RootJoint"
 -- Атрибут на Motor6D-суставе IK ROOT
 local ROOT_JOINT_ATTR = "IKRootJoint"
@@ -3432,12 +3432,14 @@ local function applyIkRootFollow(rig)
 		return
 	end
 
-	-- 0) ФОЛЛОВ ЗА ТЕЛОМ: дельта реального HumanoidRootPart уносит внешний фантом
-	--    и IK ROOT синхронно (их относительная поза остаётся прежней), дальше
-	--    каскад (шаг 1) разносит её по IK-частям.
+	-- 0) ФОЛЛОВ ЗА ТЕЛОМ: дельта реального HumanoidRootPart уносит IK ROOT,
+	--    дальше каскад (шаг 1) разносит её по IK-частям.
+	--    В режиме сустава позу IK ROOT считает движок (Motor6D к HumanoidRootPart),
+	--    поэтому body-follow к IK ROOT не применяем — иначе они будут конфликтовать.
 	--    Если сам IK ROOT выделен юзером — за тело его не тянем.
 	local outerPhantom = findPhantomRoot(ikModel)
-	local body = bodyRootOf(rig)
+	local jointMode = ikRootJointEnabled(ikModel)
+	local body = (not jointMode) and bodyRootOf(rig) or nil
 	if body then
 		local bodyNow = body.CFrame
 		local bodyLast = bodyFollowState[rig]
@@ -3447,6 +3449,8 @@ local function applyIkRootFollow(rig)
 			if isSignificantDelta(bodyDelta) then
 				local sel = selectedSet()
 				if not (sel and sel[outerPhantom]) then
+					-- внешний фантом остаётся визуальным «домиком» набора; им можно пренебречь,
+					-- но для порядка тоже переносим его без влияния на сустав
 					outerPhantom.CFrame = bodyDelta * outerPhantom.CFrame
 				end
 				if not (sel and sel[ikRoot]) then
@@ -3553,8 +3557,8 @@ function module.GetIkRootBodyFollow(rig)
 	return ikBodyFollowEnabled(ikModel)
 end
 
--- «IK ROOT» — сустав анимации: Motor6D между внешним фантомом HumanoidRootPart
--- внутри rig.IK и внутренним общим суставом «IK ROOT».
+-- «IK ROOT» — сустав анимации: Motor6D между реальным HumanoidRootPart персонажа
+-- и внутренним общим суставом «IK ROOT» внутри rig.IK.
 -- В редакторе анимаций появляется общая часть (поза сустава = Transform анимации):
 -- крутишь/возишь её — весь IK-набор позируется как один сустав.
 -- Часть перестаёт быть якорной (суставом управляет движок); IK ROOT по-прежнему
@@ -3574,6 +3578,10 @@ function module.SetIkRootJoint(rig, enabled)
 	end
 
 	if enabled then
+		local body = bodyRootOf(rig)
+		if not body then
+			return false, "не найден HumanoidRootPart тела для привязки"
+		end
 		-- не должно быть двух суставов разом
 		local old = ikRootJointOf(ikModel)
 		if old then
@@ -3584,10 +3592,10 @@ function module.SetIkRootJoint(rig, enabled)
 		ikRoot:SetAttribute("__KeepUnanchored", true)
 		local joint = Instance.new("Motor6D")
 		joint.Name = ROOT_JOINT_NAME
-		joint.Part0 = phantom
+		joint.Part0 = body
 		joint.Part1 = ikRoot
-		-- поза «как сейчас»: фантом * C0 == IK ROOT, Transform = 0
-		joint.C0 = phantom.CFrame:Inverse() * ikRoot.CFrame
+		-- поза «как сейчас»: тело * C0 == IK ROOT, Transform = 0
+		joint.C0 = body.CFrame:Inverse() * ikRoot.CFrame
 		joint.C1 = CFrame.new()
 		joint.Transform = CFrame.new()
 		joint:SetAttribute(ROOT_JOINT_ATTR, true)

@@ -2050,7 +2050,7 @@ local function styleIkRoot(ikModel)
 	end
 
 	ikRoot.Name = "IK ROOT"
-	ikRoot.Anchored = ikRoot:GetAttribute("__KeepUnanchored") ~= true
+	ikRoot.Anchored = true
 	ikRoot.CanCollide = false
 	ikRoot.CanTouch = false
 	ikRoot.CanQuery = true
@@ -3392,6 +3392,17 @@ local function ikBodyFollowEnabled(ikModel)
 	return flag == true
 end
 
+local function setIkControlsAnchored(ikModel, anchored)
+	if not ikModel then
+		return
+	end
+	for _, desc in ipairs(ikModel:GetDescendants()) do
+		if desc:IsA("BasePart") and desc:GetAttribute("IKControl") == true then
+			desc.Anchored = anchored
+		end
+	end
+end
+
 -- Выделенным объектом может оказаться сама модель IK или объект внутри неё —
 -- в таком случае работаем с персонажем-родителем рига, а не с служебной моделью.
 local function resolveCharacterRig(rig)
@@ -3433,9 +3444,12 @@ local function ikRootJointEnabled(ikModel)
 	return ikRootJointOf(ikModel) ~= nil
 end
 
--- Применяет дельту тела (HumanoidRootPart) к IK ROOT, затем дельту сдвинутого
+-- Применяет дельту тела (HumanoidRootPart) к IK ROOT, затем дельту сдвинувшегося
 -- IK ROOT — ко всем IKControl-частям. Дельта тела НИКОГДА не применяется к частям напрямую,
 -- поэтому каждая часть съезжает ровно один раз (никакого «улетания»).
+-- В режиме сустава IK ROOT ставится ТЕМ ЖЕ правилом Motor6D, что и в редакторе
+-- (фантом * C0 * Transform * C1⁻¹), а остальные части едут обычным каскадом.
+-- Части при этом остаются якорными, поэтому физика не «разгоняет» набор.
 -- Части, выделенные юзером во viewport, follow-логика не трогает.
 -- Идемпотентно: сохранённые позы обновляются каждый вызов, поэтому
 -- двойной вызов за кадр (Heartbeat + PreRender) не удваивает движение.
@@ -3450,10 +3464,11 @@ local function applyIkRootFollow(rig)
 
 	-- 0) ФОЛЛОВ ЗА ТЕЛОМ: дельта реального HumanoidRootPart уносит IK ROOT,
 	--    дальше каскад (шаг 1) разносит её по IK-частям.
-	--    Внешний фантом и IK ROOT переносятся одной и той же дельтой тела, поэтому
-	--    их относительная поза (Motor6D C0/Transform) сохраняется.
-	--    Если сам IK ROOT выделен юзером — за тело его не тянем.
+	--    В режиме сустава переносим только внешний фантом: IK ROOT и IK-части
+	--    должны ехать по Motor6D, без ручной перезаписи CFrame.
+	--    Если внешнего фантома нет — body-follow не применяется.
 	local outerPhantom = findPhantomRoot(ikModel)
+	local jointMode = ikRootJointEnabled(ikModel)
 	local body = bodyRootOf(rig)
 	if body then
 		local bodyNow = body.CFrame
@@ -3463,18 +3478,32 @@ local function applyIkRootFollow(rig)
 			local bodyDelta = bodyNow * bodyLast:Inverse()
 			if isSignificantDelta(bodyDelta) then
 				local sel = selectedSet()
-				if not (sel and sel[outerPhantom]) then
-					-- внешний фантом остаётся визуальным «домиком» набора; им можно пренебречь,
-					-- но для порядка тоже переносим его без влияния на сустав
-					outerPhantom.CFrame = bodyDelta * outerPhantom.CFrame
-				end
-				if not (sel and sel[ikRoot]) then
-					ikRoot.CFrame = bodyDelta * ikRoot.CFrame
+				if jointMode then
+					if outerPhantom and not (sel and sel[outerPhantom]) then
+						outerPhantom.CFrame = bodyDelta * outerPhantom.CFrame
+					end
+				else
+					if outerPhantom and not (sel and sel[outerPhantom]) then
+						outerPhantom.CFrame = bodyDelta * outerPhantom.CFrame
+					end
+					if not (sel and sel[ikRoot]) then
+						ikRoot.CFrame = bodyDelta * ikRoot.CFrame
+					end
 				end
 			end
 		end
 	else
 		bodyFollowState[rig] = nil
+	end
+
+	-- В режиме сустава IK ROOT ставится ровно по формуле Motor6D
+	-- (то же правило, что в Animation Editor), дальше идёт обычный каскад.
+	if jointMode then
+		local joint = ikRootJointOf(ikModel)
+		if joint and outerPhantom then
+			local c1Inverse = joint.C1 and joint.C1:Inverse() or CFrame.new()
+			ikRoot.CFrame = outerPhantom.CFrame * joint.C0 * joint.Transform * c1Inverse
+		end
 	end
 
 	-- 1) КАСКАД: дельта сдвинувшегося IK ROOT — ко всем IK-частям
@@ -3604,9 +3633,11 @@ function module.SetIkRootJoint(rig, enabled)
 		if old then
 			old:Destroy()
 		end
-		-- сустав управляет позой — часть не может быть якорной
-		ikRoot.Anchored = false
-		ikRoot:SetAttribute("__KeepUnanchored", true)
+		-- сустав анимации: значения C0/Transform меняет редактор,
+		-- а части оставляем якорными, чтобы физика не «утаскивала» набор
+		setIkControlsAnchored(ikModel, true)
+		ikRoot.Anchored = true
+		ikRoot:SetAttribute("__KeepUnanchored", nil)
 		local joint = Instance.new("Motor6D")
 		joint.Name = ROOT_JOINT_NAME
 		joint.Part0 = phantom
@@ -3625,6 +3656,7 @@ function module.SetIkRootJoint(rig, enabled)
 		end
 		ikRoot:SetAttribute("__KeepUnanchored", nil)
 		ikRoot.Anchored = true
+		setIkControlsAnchored(ikModel, false)
 		phantom.Anchored = true
 		ikModel:SetAttribute(ROOT_JOINT_ENABLED_ATTR, false)
 	end

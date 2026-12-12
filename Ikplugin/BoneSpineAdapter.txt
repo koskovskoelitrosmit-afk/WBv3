@@ -277,7 +277,7 @@ local CUSTOM_CHAINS_ATTR = "CustomChains"
 local ROOT_FOLLOW_ATTR = "RootFollow"
 -- Атрибут на rig.IK: таскать ли IK ROOT (и через него — весь набор) за реальным HumanoidRootPart
 local BODY_FOLLOW_ATTR = "BodyFollow"
--- Атрибут на rig.IK: IK ROOT — сустав анимации (Motor6D между HumanoidRootPart тела и IK ROOT)
+-- Атрибут на rig.IK: IK ROOT — сустав анимации (Motor6D между HumanoidRootPart внутри rig.IK и IK ROOT)
 local ROOT_JOINT_ENABLED_ATTR = "RootJoint"
 -- Атрибут на Motor6D-суставе IK ROOT
 local ROOT_JOINT_ATTR = "IKRootJoint"
@@ -3450,12 +3450,11 @@ local function applyIkRootFollow(rig)
 
 	-- 0) ФОЛЛОВ ЗА ТЕЛОМ: дельта реального HumanoidRootPart уносит IK ROOT,
 	--    дальше каскад (шаг 1) разносит её по IK-частям.
-	--    В режиме сустава позу IK ROOT считает движок (Motor6D к HumanoidRootPart),
-	--    поэтому body-follow к IK ROOT не применяем — иначе они будут конфликтовать.
+	--    Внешний фантом и IK ROOT переносятся одной и той же дельтой тела, поэтому
+	--    их относительная поза (Motor6D C0/Transform) сохраняется.
 	--    Если сам IK ROOT выделен юзером — за тело его не тянем.
 	local outerPhantom = findPhantomRoot(ikModel)
-	local jointMode = ikRootJointEnabled(ikModel)
-	local body = (not jointMode) and bodyRootOf(rig) or nil
+	local body = bodyRootOf(rig)
 	if body then
 		local bodyNow = body.CFrame
 		local bodyLast = bodyFollowState[rig]
@@ -3574,8 +3573,8 @@ function module.GetIkRootBodyFollow(rig)
 	return ikBodyFollowEnabled(ikModel)
 end
 
--- «IK ROOT» — сустав анимации: Motor6D между реальным HumanoidRootPart персонажа
--- и внутренним общим суставом «IK ROOT» внутри rig.IK.
+-- «IK ROOT» — сустав анимации: Motor6D между HumanoidRootPart внутри rig.IK
+-- (внешний фантом, PrimaryPart модели IK) и внутренним общим суставом «IK ROOT».
 -- В редакторе анимаций появляется общая часть (поза сустава = Transform анимации):
 -- крутишь/возишь её — весь IK-набор позируется как один сустав.
 -- Часть перестаёт быть якорной (суставом управляет движок); IK ROOT по-прежнему
@@ -3600,10 +3599,6 @@ function module.SetIkRootJoint(rig, enabled)
 	end
 
 	if enabled then
-		local body = bodyRootOf(rig)
-		if not body then
-			return false, "не найден HumanoidRootPart тела для привязки"
-		end
 		-- не должно быть двух суставов разом
 		local old = ikRootJointOf(ikModel)
 		if old then
@@ -3614,10 +3609,10 @@ function module.SetIkRootJoint(rig, enabled)
 		ikRoot:SetAttribute("__KeepUnanchored", true)
 		local joint = Instance.new("Motor6D")
 		joint.Name = ROOT_JOINT_NAME
-		joint.Part0 = body
+		joint.Part0 = phantom
 		joint.Part1 = ikRoot
-		-- поза «как сейчас»: тело * C0 == IK ROOT, Transform = 0
-		joint.C0 = body.CFrame:Inverse() * ikRoot.CFrame
+		-- поза «как сейчас»: фантом IK * C0 == IK ROOT, Transform = 0
+		joint.C0 = phantom.CFrame:Inverse() * ikRoot.CFrame
 		joint.C1 = CFrame.new()
 		joint.Transform = CFrame.new()
 		joint:SetAttribute(ROOT_JOINT_ATTR, true)

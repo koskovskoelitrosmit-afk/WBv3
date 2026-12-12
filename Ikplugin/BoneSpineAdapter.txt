@@ -67,6 +67,26 @@
       }
       Созданные на сцене цепочки хранятся в атрибуте "CustomChains" (JSON) на модели rig.IK
       и подхватываются вместе с конфигными. Удаление — через панель IK (кнопки ✕).
+
+    СВОИ ОДИНОЧНЫЕ IK-ЧАСТИ (Config.Singles):
+      module.Singles = {
+          {
+              Name    = "Antenna",          -- имя (для логов и панели)
+              Bone    = "AntennaBone",      -- кость (Bone), которая будет целиться в контрол — обязательно
+              Control = "AntennaControl",   -- имя создаваемого IK-контрола — обязательно
+              -- необязательные:
+              Color   = "00FFAA",           -- цвет контрола ("RRGGBB" или Color3)
+              Shape   = "Ball",             -- "Ball" | "Block" | "Cylinder"
+              Size    = 0.5,                -- размер контрола в studs
+              Transparency = 0.15,
+          },
+      }
+      Работает как «однокостный IK»: контрол тащишь мышью, кость поворачивается
+      к нему (swing-захват, позиция кости не двигается, скрут произвольный).
+      Покойное положение контрола — на конце кости в покое.
+      Если у кости есть дочерняя кость — контрол целится по оси к ней;
+      иначе (висячее окончание) — по оси от родительской кости (или взгляду кости).
+      Пусто/отсутствует = одиночных частей нет.
 ]]
 
 local module = {}
@@ -686,6 +706,44 @@ local function findDeep(model, name, className)
 		end
 	end
 	return nil
+end
+
+-- Мировой CFrame кости С УЧЁТОМ Transform (то, что реально «видит» игра)
+local function boneWorldCF(bone)
+	local cf = (bone.CFrame or CFrame.new()) * (bone.Transform or CFrame.new())
+	local parent = bone.Parent
+	while parent do
+		if parent.ClassName == "Bone" then
+			cf = ((parent.CFrame or CFrame.new()) * (parent.Transform or CFrame.new())) * cf
+			parent = parent.Parent
+		elseif parent:IsA("BasePart") then
+			return parent.CFrame * cf
+		else
+			return cf
+		end
+	end
+	return cf
+end
+
+-- Текущий мировой CFrame родителя кости (для перевода локальной позы в мире)
+local function parentWorldCF(bone)
+	local parent = bone.Parent
+	if not parent then
+		return CFrame.new()
+	end
+	if parent.ClassName == "Bone" then
+		return boneWorldCF(parent)
+	end
+	if parent:IsA("BasePart") then
+		return parent.CFrame
+	end
+	local ok, pivot = pcall(function()
+		return parent:GetPivot()
+	end)
+	if ok and pivot then
+		return pivot
+	end
+	return CFrame.new()
 end
 
 -- Универсальный поиск контрола: ищет в rig.IK и в самом rig (работает при передаче rig или rig.IK)
@@ -1403,6 +1461,80 @@ if not mesh then
 end
 
 -- ============================================================
+-- Bind: Одиночная IK-часть (Config.Singles): одна кость целится в один контрол
+-- ============================================================
+local function bindSingles(rig, meta, claimed)
+	local config = GetConfig(rig)
+	local defs = type(config.Singles) == "table" and config.Singles or {}
+	local out = {}
+	for _, def in ipairs(defs) do
+		if type(def) == "table" then
+			local name = tostring(def.Name or def.Bone or def.Control or "Single")
+			local boneName = def.Bone
+			local controlName = def.Control
+			if type(boneName) ~= "string" or boneName == "" then
+				table.insert(meta.Warnings, "Single '" .. name .. "': Bone (имя кости) не задан")
+			elseif type(controlName) ~= "string" or controlName == "" then
+				table.insert(meta.Warnings, "Single '" .. name .. "': Control (имя создаваемого контрола) не задан")
+			else
+				local bone = findBone(rig, boneName)
+				if not bone then
+					table.insert(meta.Warnings, "Single '" .. name .. "': кость '" .. tostring(boneName) .. "' не найдена")
+				else
+					local restCF = boneWorldCF(bone)
+
+					-- ось «куда смотрит кость» в покое: к первой дочерней кости,
+					-- иначе от родительской кости наружу, иначе - взгляд самой кости
+					local axisWorld = nil
+					local childLength = nil
+					for _, child in ipairs(bone:GetChildren()) do
+						if child.ClassName == "Bone" then
+							local childCF = boneWorldCF(child)
+							local dir = childCF.Position - restCF.Position
+							if dir.Magnitude > 1e-6 then
+								axisWorld = dir.Unit
+								childLength = dir.Magnitude
+								break
+							end
+						end
+					end
+					if not axisWorld then
+						if bone.Parent and bone.Parent.ClassName == "Bone" then
+							local parentCF = boneWorldCF(bone.Parent)
+							local dir = restCF.Position - parentCF.Position
+							if dir.Magnitude > 1e-6 then
+								axisWorld = dir.Unit
+							end
+						end
+					end
+					if not axisWorld then
+						axisWorld = restCF.LookVector
+					end
+
+					local aimLength = childLength or 1.5
+					local aimLocal = restCF:VectorToObjectSpace(axisWorld)
+
+					out[#out + 1] = {
+						Name = name,
+						Bone = bone,
+						BoneName = boneName,
+						Control = controlName,
+						AimLocal = aimLocal,
+						RestAimPoint = restCF.Position + axisWorld * aimLength,
+						Color = def.Color,
+						Shape = def.Shape,
+						Size = tonumber(def.Size),
+						Transparency = tonumber(def.Transparency),
+					}
+					claimed[bone] = claimed[bone] or "Single"
+				end
+			end
+		end
+	end
+	return out
+end
+
+-- ============================================================
 -- Общий Bind рига
 -- ============================================================
 local function bind(rig)
@@ -1417,6 +1549,7 @@ local function bind(rig)
 		Legs = {},
 		Arms = {},
 		Custom = {},
+		Singles = {},
 		Enabled = false,
 	}
 
@@ -1452,6 +1585,9 @@ local function bind(rig)
 			end
 		end
 
+		-- Одиночные IK-части (Config.Singles)
+		meta.Singles = bindSingles(rig, meta, claimed)
+
 		-- Цепочки ног и рук: сначала ноги Right/Left, затем руки Right/Left
 		for _, kind in { "Leg", "Arm" } do
 			for _, side in { "Right", "Left" } do
@@ -1468,7 +1604,7 @@ local function bind(rig)
 		end
 	end
 
-	meta.Enabled = (meta.Spine ~= nil) or (meta.Head ~= nil) or (meta.Dk ~= nil) or (#meta.Chains > 0)
+	meta.Enabled = (meta.Spine ~= nil) or (meta.Head ~= nil) or (meta.Dk ~= nil) or (#meta.Chains > 0) or (#meta.Singles > 0)
 	cache[rig] = meta
 	return meta
 end
@@ -1551,6 +1687,12 @@ function module.Restore(rig)
 		end
 		if chain.Mid and chain.Mid.Parent then
 			chain.Mid.Transform = CFrame.new()
+		end
+	end
+
+	for _, single in ipairs(meta.Singles or {}) do
+		if single.Bone then
+			single.Bone.Transform = CFrame.new()
 		end
 	end
 
@@ -1853,6 +1995,7 @@ local KIND_TO_APPEARANCE = {
 	CustomTarget = "LimbTarget",
 	CustomPole = "Pole",
 	CustomRoot = "Root",
+	Single = "Target",
 }
 
 -- Этап 1: Создаёт или возвращает Part контрола внутри rig.IK (БЕЗ немедленной привязки Motor6D,
@@ -2149,6 +2292,26 @@ function module.EnsureControls(rig)
 		end
 	end
 
+	-- 5b. Одиночные IK-части (Config.Singles)
+	if meta.Singles and #meta.Singles > 0 then
+		for _, single in ipairs(meta.Singles) do
+			local singleShape = single.Shape and parseShape(single.Shape, nil) or nil
+			local singleSize = (type(single.Size) == "number" and single.Size > 0) and single.Size or appSizes.Target
+			local singleTransparency = type(single.Transparency) == "number" and math.clamp(single.Transparency, 0, 1) or appT
+			local p, err = make(
+				single.Control,
+				CFrame.new(single.RestAimPoint),
+				parseColor(single.Color, appColors.Target),
+				singleSize,
+				singleShape,
+				singleTransparency,
+				"Single"
+			)
+			if not p then return false, err end
+			single.Part = p
+		end
+	end
+
 	-- 6. Второй проход: привязываем Motor6D для всех контролов по config.IkStructure
 	-- (теперь SpineBaseControl и все остальные родители 100% существуют в rig.IK!)
 	applyIkStructure(rig, ikModel, allControlEntries)
@@ -2192,6 +2355,14 @@ function module.EnsureControls(rig)
 			chain.Pole and chain.Pole.Name or "без полюса",
 			chain.RootControl and chain.RootControl.Name or "off",
 			tostring(parentInIk)
+			))
+	end
+	for _, single in ipairs(meta.Singles or {}) do
+		print(string.format(
+			"  Single %s: %s -> control=%s",
+			tostring(single.Name),
+			tostring(single.BoneName),
+			tostring(single.Control)
 			))
 	end
 	for _, warning in meta.Warnings do
@@ -3253,6 +3424,44 @@ end
 -- ============================================================
 -- SolveRig: Спина -> DK -> Голова -> Ноги и Руки -> Свои цепочки
 -- ============================================================
+-- Одиночные IK: кость поворачивается к контролу (swing без скрута, позиция не двигается)
+local function solveSingles(rig, meta)
+	for _, single in ipairs(meta.Singles or {}) do
+		local bone = single.Bone
+		if bone and bone.Parent then
+			local control = getControl(rig, single.Control)
+			if control then
+				local parentCF = parentWorldCF(bone)
+				local restCF = parentCF * bone.CFrame
+				local from = restCF.Position
+				local to = control.Position
+				local deltaV = to - from
+				local dist = deltaV.Magnitude
+				if dist > 1e-3 then
+					local targetDir = deltaV / dist
+					local restDir = restCF:VectorToWorldSpace(single.AimLocal)
+					local axis = restDir:Cross(targetDir)
+					local dot = math.clamp(restDir:Dot(targetDir), -1, 1)
+					local swing
+					if axis.Magnitude < 1e-6 then
+						if dot >= 0 then
+							swing = CFrame.new()
+						else
+						local ref = math.abs(restDir.X) < 0.9 and Vector3.xAxis or Vector3.yAxis
+						swing = CFrame.fromAxisAngle(restDir:Cross(ref).Unit, math.pi)
+						end
+					else
+						swing = CFrame.fromAxisAngle(axis.Unit, math.acos(dot))
+					end
+					local posedWorld = swing * restCF
+					local desiredLocal = parentCF:Inverse() * posedWorld
+					bone.Transform = bone.CFrame:Inverse() * desiredLocal
+				end
+			end
+		end
+	end
+end
+
 function module.SolveRig(rig)
 	local meta = module.Bind(rig)
 	if not meta or not meta.Enabled then
@@ -3293,6 +3502,14 @@ function module.SolveRig(rig)
 		local ok, err = pcall(solveLimbChain, rig, meta, chain)
 		if not ok then
 			warnOnce("limb solver (" .. chain.Kind .. " " .. chain.Side .. "): " .. tostring(err))
+		end
+	end
+
+	-- 6. Одиночные IK-части (Config.Singles)
+	if meta.Singles and #meta.Singles > 0 then
+		local ok, err = pcall(solveSingles, rig, meta)
+		if not ok then
+			warnOnce("singles solver: " .. tostring(err))
 		end
 	end
 end

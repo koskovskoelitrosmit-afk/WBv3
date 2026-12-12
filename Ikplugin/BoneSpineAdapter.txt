@@ -3583,6 +3583,10 @@ end
 -- При выключении сустав удаляется, якорность фантома восстанавливается.
 function module.SetIkRootJoint(rig, enabled)
 	rig = resolveCharacterRig(rig)
+	if not rig then
+		return false, "не удалось определить персонажа для IK ROOT"
+	end
+	print(string.format("[BoneSpineAdapter] SetIkRootJoint: rig=%s, enabled=%s", rig:GetFullName(), tostring(enabled)))
 	local ikModel = ikModelOf(rig)
 	if not ikModel then
 		return false, "не найден rig.IK"

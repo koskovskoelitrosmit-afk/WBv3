@@ -111,6 +111,55 @@ local function activeRigs()
 	return rigs
 end
 
+local function resolvePanelRig(item)
+	local current = item
+	while current do
+		if current.Name == "IK" and current.Parent and current.Parent:IsA("Model") then
+			return current.Parent
+		end
+		if current:IsA("Model") and current.Name ~= "IK"
+			and (current:FindFirstChildOfClass("Humanoid") or current:FindFirstChild("Config")) then
+			return current
+		end
+		current = current.Parent
+	end
+	return nil
+end
+
+-- Если activeRigs пуст (например, Studio перезапустили, а IK-набор остался на сцене),
+-- берём выделенный персонаж/IK/часть IK — без этого чекбокс тихо ничего не делал.
+local function targetRigs()
+	local seen, rigs = {}, {}
+	local function add(rig)
+		if rig and rig:IsA("Model") and rig.Parent and not seen[rig] then
+			seen[rig] = true
+			rigs[#rigs + 1] = rig
+		end
+	end
+
+	for _, rig in ipairs(activeRigs()) do
+		add(rig)
+	end
+	if #rigs > 0 then
+		return rigs
+	end
+
+	local state = global and global.state
+	add(state and state.rig)
+	local ok, selection = pcall(function()
+		return game:GetService("Selection"):Get()
+	end)
+	if ok and type(selection) == "table" then
+		for _, item in ipairs(selection) do
+			add(resolvePanelRig(item))
+		end
+	end
+	table.sort(rigs, function(a, b)
+		return a:GetFullName() < b:GetFullName()
+	end)
+	return rigs
+end
+
 local function primaryRig()
 	local state = global and global.state
 	local rig = state and state.rig
@@ -121,7 +170,12 @@ local function primaryRig()
 end
 
 local function eachActiveRig(fn)
-	for _, rig in ipairs(activeRigs()) do
+	local rigs = targetRigs()
+	if #rigs == 0 then
+		warn("[IK Panel] Нет активного рига. Выдели персонаж/IK или нажми Toggle IK, затем включи чекбокс снова.")
+		return
+	end
+	for _, rig in ipairs(rigs) do
 		local ok, err = pcall(fn, rig)
 		if not ok then
 			warn("[IK Panel] " .. tostring(err))

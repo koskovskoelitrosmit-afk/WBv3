@@ -15,18 +15,19 @@
 
     РЕШЕНИЕ ПРОБЛЕМЫ С ПАРЕНТАМИ (IkStructure):
       В EnsureControls(rig) сначала гарантированно создаются ВСЕ контролы
-      (Spine -> Dk -> Head -> Legs -> Arms -> CustomChains) внутри модели rig.IK,
+      (Spine -> Dk -> Head -> Legs -> Arms -> CustomChains) внутри рига (Part «IK ROOT»),
       и только ПОСЛЕ создания всех деталей функция applyIkStructure() привязывает их
       через Motor6D к родителям из config.IkStructure (или к HumanoidRootPart по умолчанию).
       Благодаря этому любой контрол ног/рук/DK/свой всегда находит SpineBaseControl / SpineTarget.
       Иерархия своих цепочек прописывается в том же Config.IkStructure по имени Part'а.
 
     ФАНТОМНЫЙ ТОРС (IK Root) — ИЕРАРХИЯ:
-      Модель rig.IK создаётся с клоном HumanoidRootPart (видимый неоновый "IK ROOT").
-      Все IK-части (спина, ноги, руки, свои цепочки, корни) — ДЕТИ этой одной Part:
-      в Explorer одна часть «IK ROOT» содержит весь набор контролов.
-      Поворот/сдвиг IK ROOT уносит весь набор (дельта применяется каждый кадр,
-      отключается атрибутом rig.IK "RootFollow" = false или чекбоксом в IK-панели).
+      Part "IK ROOT" (видимый неоновый клон HumanoidRootPart) создаётся прямо внутри
+      модели рига, рядом с HRP. Все IK-части (спина, ноги, руки, свои цепочки, корни) —
+      ДЕТИ этой одной Part: в Explorer одна часть «IK ROOT» содержит весь набор контролов.
+      Поворот/сдвиг IK ROOT уносит весь набор, как и поворот тела (HumanoidRootPart):
+      дельта обоих применяется каждый кадр (отключается атрибутом IK ROOT "RootFollow" = false
+      или чекбоксом Follow в IK-панели).
 
     НАСТРОЙКА ВИДА IK-ЧАСТЕЙ (Config.Appearance в конфиге рига):
       module.Appearance = {
@@ -65,7 +66,7 @@
               Transparency = 0.15,
           },
       }
-      Созданные на сцене цепочки хранятся в атрибуте "CustomChains" (JSON) на модели rig.IK
+      Созданные на сцене цепочки хранятся в атрибуте "CustomChains" (JSON) на Part «IK ROOT»
       и подхватываются вместе с конфигными. Удаление — через панель IK (кнопки ✕).
 
     СВОИ ОДИНОЧНЫЕ IK-ЧАСТИ (Config.Singles):
@@ -220,10 +221,28 @@ CFG.RootControls = {
 }
 
 -- Вперёд-объявления (определяются ниже по файлу)
-local getOrCreateIkModel
+local getOrCreateIkRoot
 local ensureControlPart
 local applyIkStructure
 local rootFollowState = setmetatable({}, { __mode = "k" })
+local hrpFollowState = setmetatable({}, { __mode = "k" })
+
+-- Все трюки с "rig.IK" переведены на ОДНУ Part "IK ROOT" внутри модели рига.
+-- Находим её по атрибуту IKRoot=true (или, если кому передадут саму Part, возвращаем её).
+local function findIkRootPart(rig)
+	if not rig then
+		return nil
+	end
+	if rig:IsA("BasePart") and rig:GetAttribute("IKRoot") == true then
+		return rig
+	end
+	for _, desc in ipairs(rig:GetDescendants()) do
+		if desc:IsA("BasePart") and desc:GetAttribute("IKRoot") == true then
+			return desc
+		end
+	end
+	return nil
+end
 
 local cache = setmetatable({}, { __mode = "k" })
 local warned = {}
@@ -263,9 +282,9 @@ local function GetConfig(Rig)
 	return {}
 end
 
--- Атрибут на модели rig.IK с JSON'ом цепочек, созданных на сцене
+-- Атрибут на IK ROOT с JSON'ом цепочек, созданных на сцене
 local CUSTOM_CHAINS_ATTR = "CustomChains"
--- Атрибут на rig.IK: двигать ли все IK-части вместе с фантомным IK ROOT
+-- Атрибут на IK ROOT: двигать ли все IK-части вместе с ним
 local ROOT_FOLLOW_ATTR = "RootFollow"
 
 -- "Ball" | "Block" | "Cylinder" (строки, Enum.PartType, русские синонимы)
@@ -363,8 +382,8 @@ local function getAppearance(rig)
 		end
 	end
 
-	-- Атрибуты модели rig.IK (GUI панель) имеют высший приоритет
-	local ikModel = rig and rig:FindFirstChild("IK")
+	-- Атрибуты IK ROOT-части (GUI панель) имеют высший приоритет
+	local ikModel = findIkRootPart(rig)
 	if ikModel then
 		local guiTransparency = ikModel:GetAttribute("IKTransparency")
 		if type(guiTransparency) == "number" then
@@ -384,9 +403,9 @@ local function getAppearance(rig)
 	return merged
 end
 
--- Размерный множитель из GUI-панели (атрибут rig.IK "IKSizeScale")
+-- Размерный множитель из GUI-панели (атрибут IK ROOT "IKSizeScale")
 local function getGuiSizeScale(rig)
-	local ikModel = rig and rig:FindFirstChild("IK")
+	local ikModel = findIkRootPart(rig)
 	local scale = ikModel and ikModel:GetAttribute("IKSizeScale")
 	if type(scale) == "number" and scale > 0 then
 		return scale
@@ -394,9 +413,9 @@ local function getGuiSizeScale(rig)
 	return 1
 end
 
--- JSON цепочек, созданных на сцене (хранится на модели rig.IK)
+-- JSON цепочек, созданных на сцене (хранится на IK ROOT)
 local function readSceneChains(rig)
-	local ikModel = rig and rig:FindFirstChild("IK")
+	local ikModel = findIkRootPart(rig)
 	local raw = ikModel and ikModel:GetAttribute(CUSTOM_CHAINS_ATTR)
 	if type(raw) ~= "string" or raw == "" then
 		return {}
@@ -411,7 +430,7 @@ local function readSceneChains(rig)
 end
 
 local function writeSceneChains(rig, list)
-	local ikModel, ikErr = getOrCreateIkModel(rig)
+	local ikModel, ikErr = getOrCreateIkRoot(rig)
 	if not ikModel then
 		return false, ikErr
 	end
@@ -424,7 +443,7 @@ local function writeSceneChains(rig, list)
 	return true
 end
 
--- Все кастомные определения: Config.CustomChains + сценные (атрибут rig.IK)
+-- Все кастомные определения: Config.CustomChains + сценные (атрибут IK ROOT)
 -- Каждая запись: { Name, Root, Mid, End?, Mesh?, Target, Pole?, RootControl?, Anchor?,
 --                  BendSign?, Length?, Color?, PoleColor?, RootColor?, Shape?, Size?,
 --                  Transparency?, _Scene? }
@@ -750,12 +769,12 @@ local function parentWorldCF(bone)
 	return CFrame.new()
 end
 
--- Универсальный поиск контрола: ищет в rig.IK и в самом rig (работает при передаче rig или rig.IK)
+-- Универсальный поиск контрола: ищет внутри IK ROOT и в самом риге (работает при передаче rig или IK ROOT)
 local function getControl(rig, name)
 	if not rig or not name or name == "" then
 		return nil
 	end
-	local ikModel = (rig.Name == "IK" and rig:IsA("Model")) and rig or rig:FindFirstChild("IK")
+	local ikModel = findIkRootPart(rig)
 	if ikModel then
 		local part = findDeep(ikModel, name, "BasePart")
 		if part then
@@ -1900,22 +1919,14 @@ local function addLabel(part)
 	billboard.Parent = part
 end
 
--- Делает фантомный корень rig.IK заметным и подписанным:
+-- Делает IK ROOT заметным и подписанным:
 -- это ЧАСТЬ ТЕЛА рига — покрутив его, ты поворачиваешь все IK-части разом.
 local IK_ROOT_ATTR = "IKRoot"
 
-local function styleIkRoot(ikModel)
-	local ikRoot = nil
-	if ikModel.PrimaryPart and ikModel.PrimaryPart:IsA("BasePart") then
-		ikRoot = ikModel.PrimaryPart
-	end
-	if not ikRoot then
-		ikRoot = findPartBySuffix(ikModel, "HumanoidRootPart")
-		if ikRoot then
-			ikModel.PrimaryPart = ikRoot
-		end
-	end
-	if not ikRoot then
+-- Делает IK ROOT заметным и подписанным: это ЧАСТЬ ТЕЛА рига — покрутив её,
+-- ты поворачиваешь все IK-части разом. ikRoot — сама Part (находится по атрибуту IKRoot).
+local function styleIkRoot(ikRoot)
+	if not ikRoot or not ikRoot:IsA("BasePart") then
 		return nil
 	end
 
@@ -1956,19 +1967,16 @@ local function styleIkRoot(ikModel)
 	return ikRoot
 end
 
--- ИЕРАРХИЯ: все IK-части — ДЕТИ фантомного IK ROOT (одной Part внутри rig.IK).
--- Так в Explorer получается одна часть «IK ROOT», в которой лежит весь набор контролов;
+-- ИЕРАРХИЯ: все IK-части — ДЕТИ IK ROOT (одной Part прямо внутри модели рига).
+-- Так в Explorer одна часть «IK ROOT» содержит весь набор контролов;
 -- поворот/сдвиг IK ROOT уносит все части (дельту применяет applyIkRootFollow каждый кадр,
--- отключается атрибутом rig.IK "RootFollow" = false или чекбоксом в панели IK).
-local function nestControlsIntoRoot(ikModel)
-	if not ikModel then
+-- отключается атрибутом IK ROOT "RootFollow" = false или чекбоксом в панели IK).
+-- ikRoot — сама Part; все контролы становятся её детьми.
+local function nestControlsIntoRoot(ikRoot)
+	if not ikRoot or not ikRoot:IsA("BasePart") then
 		return
 	end
-	local ikRoot = (ikModel.PrimaryPart and ikModel.PrimaryPart:IsA("BasePart")) and ikModel.PrimaryPart or findPartBySuffix(ikModel, "HumanoidRootPart")
-	if not ikRoot then
-		return
-	end
-	for _, desc in ipairs(ikModel:GetDescendants()) do
+	for _, desc in ipairs(ikRoot:GetDescendants()) do
 		if desc:IsA("BasePart") and desc ~= ikRoot and desc:GetAttribute("IKControl") == true then
 			if desc.Parent ~= ikRoot then
 				desc.Parent = ikRoot
@@ -1977,25 +1985,37 @@ local function nestControlsIntoRoot(ikModel)
 	end
 end
 
-getOrCreateIkModel = function(rig)
-	local ikModel = rig:FindFirstChild("IK")
-	if ikModel and ikModel:IsA("Model") then
-		styleIkRoot(ikModel)
-		return ikModel
+-- Создаёт/возвращает IK ROOT — одну Part прямо внутри модели рига (рядом с HRP),
+-- в которой живут все IK-части. Модель rig.IK больше НЕ создаётся; старый
+-- формат (модель "IK" с клоном HRP) автоматически мигрируется при первом запуске.
+getOrCreateIkRoot = function(rig)
+	-- 1) Миграция старого формата: модель "IK" с клоном HRP внутри (ДО обычного поиска,
+	--    т.к. ключ IKRoot там тоже стоит — иначе «нашлись» бы внутри обёртки)
+	local legacy = rig:FindFirstChild("IK")
+	if legacy and legacy:IsA("Model") then
+		local legacyRoot = legacy.PrimaryPart
+		if not legacyRoot or not legacyRoot:IsA("BasePart") then
+			legacyRoot = findPartBySuffix(legacy, "HumanoidRootPart")
+		end
+		if legacyRoot and legacyRoot:IsA("BasePart") then
+			legacyRoot.Name = "IK ROOT"
+			legacyRoot.Parent = rig
+			legacy:Destroy() -- остаётся только лишний Humanoid — удаляем
+			styleIkRoot(legacyRoot)
+			return legacyRoot
+		end
+	end
+
+	local existing = findIkRootPart(rig)
+	if existing then
+		styleIkRoot(existing)
+		return existing
 	end
 
 	local rootpartfinded = findPartBySuffix(rig, "HumanoidRootPart")
 	if not rootpartfinded then
-		return nil, "не найден HumanoidRootPart в риге для создания модели IK"
+		return nil, "не найден HumanoidRootPart в риге"
 	end
-
-	ikModel = Instance.new("Model")
-	ikModel.Name = "IK"
-	ikModel.Parent = rig
-
-	local hm = Instance.new("Humanoid")
-	hm.Name = "Humanoid"
-	hm.Parent = ikModel
 
 	local ikRoot = rootpartfinded:Clone()
 	for _, child in ipairs(ikRoot:GetChildren()) do
@@ -2006,11 +2026,11 @@ getOrCreateIkModel = function(rig)
 	if ikRoot:FindFirstChild("Root") then
 		ikRoot:FindFirstChild("Root"):Destroy()
 	end
-	ikRoot.Parent = ikModel
-	ikModel.PrimaryPart = ikRoot
-	styleIkRoot(ikModel)
+	ikRoot.Name = "IK ROOT"
+	ikRoot.Parent = rig
+	styleIkRoot(ikRoot)
 
-	return ikModel
+	return ikRoot
 end
 
 -- Ключи Appearance.Shapes для разных видов контролов
@@ -2029,10 +2049,10 @@ local KIND_TO_APPEARANCE = {
 	SinglePole = "Pole",
 }
 
--- Этап 1: Создаёт или возвращает Part контрола внутри rig.IK (БЕЗ немедленной привязки Motor6D,
+-- Этап 1: Создаёт или возвращает Part контрола внутри рига (в IK ROOT; БЕЗ немедленной привязки Motor6D,
 -- чтобы не зависеть от порядка создания парентов).
--- transparency/kind: необязательно. Прозрачность по умолчанию — Config.Appearance / атрибут rig.IK "IKTransparency".
--- Форма: атрибут rig.IK "IKShape" (GUI) > аргумент shape > Config.Appearance.Shapes[kind] > Ball.
+-- transparency/kind: необязательно. Прозрачность по умолчанию — Config.Appearance / атрибут IK ROOT "IKTransparency".
+-- Форма: атрибут IK ROOT "IKShape" (GUI) > аргумент shape > Config.Appearance.Shapes[kind] > Ball.
 ensureControlPart = function(rig, ikModel, name, cframe, color, size, shape, transparency, kind)
 	if not name or name == "" then
 		return nil, "пустое имя контрола"
@@ -2117,16 +2137,16 @@ local function hasValidMotor(ikModel, part, expectedParent)
 	return false
 end
 
--- Этап 2: Привязывает ВСЕ контролы через Motor6D строго ПОСЛЕ того, как все Part уже созданы в rig.IK.
+-- Этап 2: Привязывает ВСЕ контролы через Motor6D строго ПОСЛЕ создания всех Part.
 -- Родители берутся из config.IkStructure (с поддержкой запасного config.IkStructureLegsArms).
 applyIkStructure = function(rig, ikModel, entries)
 	if not autopodviazka then
 		return
 	end
 
-	local defaultRoot = findPartBySuffix(ikModel, "HumanoidRootPart")
+	local defaultRoot = ikModel -- сам IK ROOT (раньше — «HumanoidRootPart» внутри модели rig.IK)
 	if not defaultRoot then
-		warn("[BoneSpineAdapter] Не найден HumanoidRootPart внутри rig.IK!")
+		warn("[BoneSpineAdapter] Не найден IK ROOT для привязки контролов!")
 		return
 	end
 
@@ -2141,7 +2161,7 @@ applyIkStructure = function(rig, ikModel, entries)
 				parentPart = findDeep(ikModel, parentName, "BasePart") or findPartBySuffix(ikModel, parentName)
 				if not parentPart then
 					warn(string.format(
-						"[BoneSpineAdapter] IkStructure: родитель '%s' для '%s' не найден в rig.IK, привязываю к HumanoidRootPart",
+						"[BoneSpineAdapter] IkStructure: родитель '%s' для '%s' не найден в IK ROOT, привязываю к IK ROOT",
 						tostring(parentName),
 						part.Name
 						))
@@ -2169,7 +2189,7 @@ function module.EnsureControls(rig)
 		return false, "кости спины / ног / рук не найдены. " .. table.concat(meta.Warnings, " | ")
 	end
 
-	local ikModel, ikErr = getOrCreateIkModel(rig)
+	local ikModel, ikErr = getOrCreateIkRoot(rig)
 	if not ikModel then
 		return false, ikErr
 	end
@@ -2283,7 +2303,7 @@ function module.EnsureControls(rig)
 		)
 		if not targetPart then return false, targetErr end
 		if not isCustom then
-			-- Авто-починка: если старый таргет в rig.IK застрял в районе колена, переносим его на щиколотку
+			-- Авто-починка: если старый таргет застрял в районе колена, переносим его на щиколотку
 			local midWorldPos = chain.Mesh.CFrame:PointToWorldSpace(chain.LocalMid)
 			if (targetPart.Position - midWorldPos).Magnitude < chain.L1 * 0.45 then
 				targetPart.CFrame = CFrame.new(limbRest.Target)
@@ -2361,7 +2381,7 @@ function module.EnsureControls(rig)
 	end
 
 	-- 6. Второй проход: привязываем Motor6D для всех контролов по config.IkStructure
-	-- (теперь SpineBaseControl и все остальные родители 100% существуют в rig.IK!)
+	-- (теперь SpineBaseControl и все остальные родители 100% существуют!)
 	applyIkStructure(rig, ikModel, allControlEntries)
 
 	-- 7. Иерархия: все IK-части — дети фантомного IK ROOT (одна часть держит весь набор)
@@ -3129,20 +3149,12 @@ end
 -- Фантомный IK ROOT: крутишь его — все IK-части едут вместе с ним
 -- ============================================================
 local function ikModelOf(rig)
-	local ikModel = rig and rig:FindFirstChild("IK")
-	if ikModel and ikModel:IsA("Model") then
-		return ikModel
-	end
-	return nil
+	return findIkRootPart(rig)
 end
 
+-- IK ROOT — теперь сама Part прямо в риге (модели rig.IK больше нет)
 local function ikRootOf(rig)
-	local ikModel = ikModelOf(rig)
-	local primary = ikModel and ikModel.PrimaryPart
-	if primary and primary:IsA("BasePart") then
-		return primary
-	end
-	return ikModel and findPartBySuffix(ikModel, "HumanoidRootPart") or nil
+	return ikModelOf(rig)
 end
 
 module.GetIkModel = ikModelOf
@@ -3156,37 +3168,65 @@ local function ikRootFollowEnabled(ikModel)
 	return flag == true
 end
 
--- Применяет дельту сдвинутого IK ROOT ко всем IKControl-частям.
--- Идемпотентно: сохранённая поза обновляется каждый вызов, поэтому
--- двойной вызов за кадр (Heartbeat + PreRender) не удваивает движение.
-local function applyIkRootFollow(rig)
-	local ikModel = ikModelOf(rig)
-	local ikRoot = ikRootOf(rig)
-	if not ikModel or not ikRoot then
-		rootFollowState[rig] = nil
-		return
-	end
-
-	local current = ikRoot.CFrame
-	local last = rootFollowState[rig]
-	rootFollowState[rig] = current
-
-	if not ikRootFollowEnabled(ikModel) or not last then
-		return
-	end
-
-	local delta = current * last:Inverse()
+-- Достаточно ли велика дельта, чтобы что-то двигать (отсекаем шум)
+local function followDeltaSignificant(delta)
 	local positionDelta = delta.Position.Magnitude
 	local _, angleDelta = delta:ToAxisAngle()
-	if positionDelta < 1e-4 and math.abs(angleDelta) < 1e-4 then
-		return
-	end
+	return positionDelta >= 1e-4 or math.abs(angleDelta) >= 1e-4
+end
 
-	for _, desc in ipairs(ikModel:GetDescendants()) do
+-- Переносит дельту ко всем IKControl-частям под IK ROOT
+local function applyDeltaToControls(ikRoot, delta)
+	for _, desc in ipairs(ikRoot:GetDescendants()) do
 		if desc:IsA("BasePart") and desc ~= ikRoot and desc:GetAttribute("IKControl") == true then
 			desc.CFrame = delta * desc.CFrame
 		end
 	end
+end
+
+-- Применяет дельту сдвинутого IK ROOT и дельту тела рига (HumanoidRootPart)
+-- ко всем IKControl-частям. Так вращать персонажа целиком можно за HRP,
+-- и IK-части поедут вслед — отдельно их крутить не нужно.
+-- Идемпотентно: сохранённая поза обновляется каждый вызов, поэтому
+-- двойной вызов за кадр (Heartbeat + PreRender) не удваивает движение.
+local function applyIkRootFollow(rig)
+	local ikRoot = ikRootOf(rig)
+	if not ikRoot then
+		rootFollowState[rig] = nil
+		hrpFollowState[rig] = nil
+		return
+	end
+	local enabled = ikRootFollowEnabled(ikRoot)
+
+	-- 1) Тело рига уехало -> тащим следом И корень, И контролы
+	local body = getRoot(rig)
+	local hrpCF = body and body.CFrame or nil
+	local lastHrp = hrpFollowState[rig]
+	hrpFollowState[rig] = hrpCF
+	if enabled and hrpCF and lastHrp then
+		local hdelta = hrpCF * lastHrp:Inverse()
+		if followDeltaSignificant(hdelta) then
+			applyDeltaToControls(ikRoot, hdelta)
+			ikRoot.CFrame = hdelta * ikRoot.CFrame
+			-- этот сдвиг корня УЖЕ учтён: в шаге 2 не должен повториться
+			rootFollowState[rig] = ikRoot.CFrame
+		end
+	end
+
+	-- 2) Сам корень уехал (крутили фантомную часть) -> тащим контролы (прежняя логика)
+	local current = ikRoot.CFrame
+	local last = rootFollowState[rig]
+	rootFollowState[rig] = current
+
+	if not enabled or not last then
+		return
+	end
+
+	local delta = current * last:Inverse()
+	if not followDeltaSignificant(delta) then
+		return
+	end
+	applyDeltaToControls(ikRoot, delta)
 end
 
 -- Привязка IK ROOT к позе реального HumanoidRootPart (с сохранением офсетов контролов)
@@ -3206,10 +3246,11 @@ function module.ResetIkRoot(rig)
 		end
 	end
 	rootFollowState[rig] = ikRoot.CFrame
+	hrpFollowState[rig] = body.CFrame
 	return true
 end
 
--- Включить/выключить перенос дельты IK ROOT на IK-части (атрибут на модели rig.IK)
+-- Включить/выключить перенос дельты IK ROOT на IK-части (атрибут на IK ROOT)
 function module.SetIkRootFollow(rig, enabled)
 	local ikModel = ikModelOf(rig)
 	if not ikModel then
@@ -3314,7 +3355,7 @@ local function normalizeCustomChainDef(def)
 	}
 end
 
--- Создать свою цепочку на сцене: def сохраняется в атрибут "CustomChains" на rig.IK,
+-- Создать свою цепочку на сцене: def сохраняется в атрибут "CustomChains" на IK ROOT,
 -- после чего контролы создаются обычным EnsureControls (Motor6D по IkStructure).
 function module.AddCustomChain(rig, def)
 	if not rig or not rig:IsA("Model") then
@@ -3335,24 +3376,24 @@ function module.AddCustomChain(rig, def)
 		return false, "кость Mid '" .. normalized.Mid .. "' не найдена в риге"
 	end
 
-	-- Имя таргета не должно быть занято существующим объектом в rig.IK
+	-- Имя таргета не должно быть занято существующим объектом в IK ROOT
 	local ikModel = ikModelOf(rig)
 	if ikModel and findDeep(ikModel, normalized.Target) then
 		local existing = findDeep(ikModel, normalized.Target)
 		if not existing:GetAttribute("IKControl") then
-			return false, "'" .. normalized.Target .. "' уже существует в rig.IK и не является IK-контролом"
+			return false, "'" .. normalized.Target .. "' уже существует в IK ROOT и не является IK-контролом"
 		end
 	end
 	if normalized.Pole and ikModel and findDeep(ikModel, normalized.Pole) then
 		local existing = findDeep(ikModel, normalized.Pole)
 		if not existing:GetAttribute("IKControl") then
-			return false, "'" .. normalized.Pole .. "' уже существует в rig.IK и не является IK-контролом"
+			return false, "'" .. normalized.Pole .. "' уже существует в IK ROOT и не является IK-контролом"
 		end
 	end
 	if normalized.RootControl and ikModel and findDeep(ikModel, normalized.RootControl) then
 		local existing = findDeep(ikModel, normalized.RootControl)
 		if not existing:GetAttribute("IKControl") then
-			return false, "'" .. normalized.RootControl .. "' уже существует в rig.IK и не является IK-контролом"
+			return false, "'" .. normalized.RootControl .. "' уже существует в IK ROOT и не является IK-контролом"
 		end
 	end
 

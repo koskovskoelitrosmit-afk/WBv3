@@ -988,8 +988,8 @@ local function createHandle(rig, item, settings)
 	local name = baseName
 	local counter = 1
 	local IkModel 
-	if rig:FindFirstChild("IK") then
-		IkModel=rig:FindFirstChild("IK")
+	if rig:FindFirstChild("IK", true) then
+		IkModel=rig:FindFirstChild("IK", true)
 	else
 		IkModel = Instance.new("Model",rig)
 		IkModel.Name = "IK"

@@ -379,7 +379,7 @@ local function getAppearance(rig)
 	end
 
 	-- Атрибуты модели rig.IK (GUI панель) имеют высший приоритет
-	local ikModel = rig and rig:FindFirstChild("IK")
+	local ikModel = rig and rig:FindFirstChild("IK", true)
 	if ikModel then
 		local guiTransparency = ikModel:GetAttribute("IKTransparency")
 		if type(guiTransparency) == "number" then
@@ -401,7 +401,7 @@ end
 
 -- Размерный множитель из GUI-панели (атрибут rig.IK "IKSizeScale")
 local function getGuiSizeScale(rig)
-	local ikModel = rig and rig:FindFirstChild("IK")
+	local ikModel = rig and rig:FindFirstChild("IK", true)
 	local scale = ikModel and ikModel:GetAttribute("IKSizeScale")
 	if type(scale) == "number" and scale > 0 then
 		return scale
@@ -411,7 +411,7 @@ end
 
 -- JSON цепочек, созданных на сцене (хранится на модели rig.IK)
 local function readSceneChains(rig)
-	local ikModel = rig and rig:FindFirstChild("IK")
+	local ikModel = rig and rig:FindFirstChild("IK", true)
 	local raw = ikModel and ikModel:GetAttribute(CUSTOM_CHAINS_ATTR)
 	if type(raw) ~= "string" or raw == "" then
 		return {}
@@ -770,7 +770,7 @@ local function getControl(rig, name)
 	if not rig or not name or name == "" then
 		return nil
 	end
-	local ikModel = (rig.Name == "IK" and rig:IsA("Model")) and rig or rig:FindFirstChild("IK")
+	local ikModel = (rig.Name == "IK" and rig:IsA("Model")) and rig or rig:FindFirstChild("IK", true)
 	if ikModel then
 		local part = findDeep(ikModel, name, "BasePart")
 		if part then
@@ -2007,7 +2007,7 @@ local function nestControlsIntoRoot(ikModel)
 end
 
 getOrCreateIkModel = function(rig)
-	local ikModel = rig:FindFirstChild("IK")
+	local ikModel = rig:FindFirstChild("IK", true)
 	if ikModel and ikModel:IsA("Model") then
 		styleIkRoot(ikModel)
 		return ikModel
@@ -3170,7 +3170,7 @@ local function bodyRootOf(rig)
 	if not rig then
 		return nil
 	end
-	local ikModel = rig:FindFirstChild("IK")
+	local ikModel = rig:FindFirstChild("IK", true)
 	local body = getRoot(rig)
 	if body and ikModel and body:IsDescendantOf(ikModel) then
 		body = nil
@@ -3210,7 +3210,7 @@ local function isSignificantDelta(delta)
 end
 
 local function ikModelOf(rig)
-	local ikModel = rig and rig:FindFirstChild("IK")
+	local ikModel = rig and rig:FindFirstChild("IK", true)
 	if ikModel and ikModel:IsA("Model") then
 		return ikModel
 	end
@@ -3399,6 +3399,11 @@ function module.GetIkRootBodyFollow(rig)
 	return ikBodyFollowEnabled(ikModel)
 end
 
+-- При включении сустава прячем Humanoid внутри rig.IK (чтобы редактор анимаций
+-- не показывал набор как отдельного персонажа) и вкладываем модель rig.IK в само тело.
+-- При выключении всё возвращается обратно.
+local hiddenIkHumanoids = {}
+
 -- «IK ROOT» — сустав анимации: Motor6D между реальным HumanoidRootPart и IK ROOT.
 -- В редакторе анимаций появляется общая часть (поза сустава = Transform анимации):
 -- крутишь/возишь её — весь IK-набор позируется как один сустав.
@@ -3434,6 +3439,15 @@ function module.SetIkRootJoint(rig, enabled)
 		joint.Transform = CFrame.new()
 		joint:SetAttribute(ROOT_JOINT_ATTR, true)
 		joint.Parent = ikModel
+		-- редактор анимаций должен видеть IK-набор внутри тела, а не как отдельную модель
+		local nestedHumanoid = ikModel:FindFirstChildOfClass("Humanoid")
+		if nestedHumanoid then
+			hiddenIkHumanoids[rig] = nestedHumanoid
+			nestedHumanoid.Parent = nil
+		end
+		if ikModel.Parent ~= body then
+			ikModel.Parent = body
+		end
 		ikModel:SetAttribute(ROOT_JOINT_ENABLED_ATTR, true)
 	else
 		local joint = ikRootJointOf(ikModel)
@@ -3441,6 +3455,14 @@ function module.SetIkRootJoint(rig, enabled)
 			joint:Destroy()
 		end
 		ikRoot.Anchored = true
+		local nestedHumanoid = hiddenIkHumanoids[rig]
+		if nestedHumanoid then
+			nestedHumanoid.Parent = ikModel
+			hiddenIkHumanoids[rig] = nil
+		end
+		if ikModel.Parent ~= rig then
+			ikModel.Parent = rig
+		end
 		ikModel:SetAttribute(ROOT_JOINT_ENABLED_ATTR, false)
 	end
 	-- состояния запоминаем заново, чтобы ничего не «накопилось» со старого режима

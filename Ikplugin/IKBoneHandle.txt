@@ -152,7 +152,8 @@ local function getRoot(rig)
 		return rig.PrimaryPart
 	end
 	for _, descendant in rig:GetDescendants() do
-		if descendant:IsA("BasePart") and descendant.Name == "HumanoidRootPart" and descendant:GetAttribute("IKRoot") ~= true then
+		if descendant:IsA("BasePart") and descendant.Name == "HumanoidRootPart"
+			and descendant:GetAttribute("IKRoot") ~= true and descendant:GetAttribute("IKPhantomRoot") ~= true then
 			return descendant
 		end
 	end

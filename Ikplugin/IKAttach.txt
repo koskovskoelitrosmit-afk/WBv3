@@ -165,31 +165,114 @@ local function getRoot(rig)
 	if humanoid and humanoid.RootPart then
 		return humanoid.RootPart
 	end
-	if rig.PrimaryPart then
+	if rig.PrimaryPart and rig.PrimaryPart:GetAttribute("IKPhantomRoot") ~= true and rig.PrimaryPart:GetAttribute("IKRoot") ~= true then
 		return rig.PrimaryPart
 	end
 	for _, descendant in rig:GetDescendants() do
-		if descendant:IsA("BasePart") and descendant.Name == "HumanoidRootPart" and descendant:GetAttribute("IKRoot") ~= true then
+		if descendant:IsA("BasePart") and descendant.Name == "HumanoidRootPart"
+			and descendant:GetAttribute("IKRoot") ~= true and descendant:GetAttribute("IKPhantomRoot") ~= true then
 			return descendant
 		end
 	end
 	return rig:FindFirstChildWhichIsA("BasePart", true)
 end
 
--- Фантомный IK ROOT внутри rig.IK: PrimaryPart либо Part с атрибутом IKRoot
-local function findPhantomRoot(IkModel)
+-- Внешний фантом rig.IK (клон HumanoidRootPart): атрибут IKPhantomRoot
+local function findOuterPhantom(IkModel)
 	if not IkModel then
 		return nil
 	end
-	if IkModel.PrimaryPart and IkModel.PrimaryPart:IsA("BasePart") then
-		return IkModel.PrimaryPart
+	for _, descendant in ipairs(IkModel:GetDescendants()) do
+		if descendant:IsA("BasePart") and descendant:GetAttribute("IKPhantomRoot") == true then
+			return descendant
+		end
+	end
+	return nil
+end
+
+-- Внутренний общий сустав «IK ROOT»: атрибут IKRoot
+local function findIkRoot(IkModel)
+	if not IkModel then
+		return nil
 	end
 	for _, descendant in ipairs(IkModel:GetDescendants()) do
 		if descendant:IsA("BasePart") and descendant:GetAttribute("IKRoot") == true then
 			return descendant
 		end
 	end
+	-- миграция совсем старого фантома (был PrimaryPart и назывался HumanoidRootPart/IK ROOT)
+	local primary = IkModel.PrimaryPart
+	if primary and primary:IsA("BasePart") and (primary.Name == "IK ROOT" or primary.Name == "HumanoidRootPart") then
+		primary.Name = "IK ROOT"
+		primary:SetAttribute("IKRoot", true)
+		primary:SetAttribute("IKPhantomRoot", nil)
+		return primary
+	end
 	return nil
+end
+
+local function stripConstraintChildren(part)
+	for _, child in ipairs(part:GetChildren()) do
+		if child:IsA("Motor6D") or child:IsA("Weld") or child:IsA("WeldConstraint") then
+			child:Destroy()
+		end
+	end
+	if part:FindFirstChild("Root") then
+		part:FindFirstChild("Root"):Destroy()
+	end
+end
+
+local function ensureIkHierarchy(rig, IkModel)
+	if not rig or not IkModel then
+		return nil
+	end
+	local outer = findOuterPhantom(IkModel)
+	local inner = findIkRoot(IkModel)
+	if not outer then
+		local realRoot = getRoot(rig)
+		if realRoot and not realRoot:IsDescendantOf(IkModel) then
+			outer = realRoot:Clone()
+			stripConstraintChildren(outer)
+			outer.Name = "HumanoidRootPart"
+			outer.Anchored = true
+			outer.CanCollide = false
+			outer.CanTouch = false
+			outer.CanQuery = false
+			outer.CastShadow = false
+			outer.Massless = true
+			outer.Transparency = 1
+			outer.CFrame = inner and inner.CFrame or realRoot.CFrame
+			outer:SetAttribute("IKPhantomRoot", true)
+			outer:SetAttribute("IKRoot", nil)
+			outer.Parent = IkModel
+		end
+	end
+	if not inner and outer then
+		inner = Instance.new("Part")
+		inner.Name = "IK ROOT"
+		inner.Shape = outer.Shape
+		inner.Size = outer.Size
+		inner.CFrame = outer.CFrame
+		inner.Anchored = true
+		inner.CanCollide = false
+		inner.CanTouch = false
+		inner.CanQuery = true
+		inner.CastShadow = false
+		inner.Massless = true
+		inner.Locked = false
+		inner.Material = Enum.Material.Neon
+		inner.Color = Color3.fromRGB(255, 128, 64)
+		inner.Transparency = 0.45
+		inner:SetAttribute("IKRoot", true)
+		inner.Parent = outer
+	end
+	if outer and inner and inner.Parent ~= outer then
+		inner.Parent = outer
+	end
+	if outer then
+		IkModel.PrimaryPart = outer
+	end
+	return inner
 end
 
 local function meshOf(bone)
@@ -990,19 +1073,15 @@ local function createHandle(rig, item, settings)
 	local IkModel 
 	if rig:FindFirstChild("IK", true) then
 		IkModel=rig:FindFirstChild("IK", true)
+		ensureIkHierarchy(rig, IkModel)
 	else
-		IkModel = Instance.new("Model",rig)
+		IkModel = Instance.new("Model")
 		IkModel.Name = "IK"
-		local HM = Instance.new("Humanoid",IkModel)
+		IkModel.Parent = rig
+		local HM = Instance.new("Humanoid")
 		HM.Name = "Humanoid"
-		local IKRoot = rig.HumanoidRootPart:Clone()
-		IKRoot.Name = "IK ROOT"
-		IKRoot:SetAttribute("IKRoot", true)
-		IKRoot.Parent = IkModel
-		if IKRoot:FindFirstChild("Root") then
-			IKRoot:FindFirstChild("Root"):Destroy()
-		end
-		IkModel.PrimaryPart =IKRoot
+		HM.Parent = IkModel
+		ensureIkHierarchy(rig, IkModel)
 	end
 	while IkModel:FindFirstChild(name) do
 		counter += 1
@@ -1041,9 +1120,9 @@ local function createHandle(rig, item, settings)
 	addLabel(part, name)
 	part.Parent = IkModel
 	if autopodviazka ==true then
-		local phantomRoot = findPhantomRoot(IkModel)
-		if phantomRoot then
-			attachWithMotor6D(phantomRoot, part, part.Name)
+		local ikRoot = findIkRoot(IkModel)
+		if ikRoot then
+			attachWithMotor6D(ikRoot, part, part.Name)
 		end
 	end
 	return part

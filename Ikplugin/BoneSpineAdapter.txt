@@ -1980,10 +1980,12 @@ local function createPhantomPart(realRoot, pivot)
 	phantom.Anchored = true
 	phantom.CanCollide = false
 	phantom.CanTouch = false
-	phantom.CanQuery = false
+	phantom.CanQuery = true
 	phantom.CastShadow = false
 	phantom.Massless = true
-	phantom.Transparency = 1
+	phantom.Material = Enum.Material.Neon
+	phantom.Color = Color3.fromRGB(64, 160, 255)
+	phantom.Transparency = 0.72
 	phantom.CFrame = pivot or realRoot.CFrame
 	phantom:SetAttribute(IK_PHANTOM_ATTR, true)
 	phantom:SetAttribute(IK_ROOT_ATTR, nil)
@@ -2019,9 +2021,12 @@ local function styleOuterPhantom(phantom)
 	phantom.Anchored = true
 	phantom.CanCollide = false
 	phantom.CanTouch = false
+	phantom.CanQuery = true
 	phantom.CastShadow = false
 	phantom.Massless = true
-	phantom.Transparency = 1
+	phantom.Material = Enum.Material.Neon
+	phantom.Color = Color3.fromRGB(64, 160, 255)
+	phantom.Transparency = 0.72
 	phantom:SetAttribute(IK_PHANTOM_ATTR, true)
 	phantom:SetAttribute(IK_ROOT_ATTR, nil)
 	return phantom

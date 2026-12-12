@@ -237,10 +237,12 @@ local function ensureIkHierarchy(rig, IkModel)
 			outer.Anchored = true
 			outer.CanCollide = false
 			outer.CanTouch = false
-			outer.CanQuery = false
+			outer.CanQuery = true
 			outer.CastShadow = false
 			outer.Massless = true
-			outer.Transparency = 1
+			outer.Material = Enum.Material.Neon
+			outer.Color = Color3.fromRGB(64, 160, 255)
+			outer.Transparency = 0.72
 			outer.CFrame = inner and inner.CFrame or realRoot.CFrame
 			outer:SetAttribute("IKPhantomRoot", true)
 			outer:SetAttribute("IKRoot", nil)

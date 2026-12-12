@@ -971,46 +971,22 @@ local function createHandle(rig, item, settings)
 	local baseName = item.Name .. CFG.HandleSuffix
 	local name = baseName
 	local counter = 1
-	-- Единая структура с BoneSpineAdapter: одна Part "IK ROOT" прямо внутри рига
-	-- (find по атрибуту IKRoot). Если адаптер её ещё не создал — создаём такую же.
-	local ikRoot = nil
-	for _, desc in ipairs(rig:GetDescendants()) do
-		if desc:IsA("BasePart") and desc:GetAttribute("IKRoot") == true then
-			ikRoot = desc
-			break
+	local IkModel 
+	if rig:FindFirstChild("IK") then
+		IkModel=rig:FindFirstChild("IK")
+	else
+		IkModel = Instance.new("Model",rig)
+		IkModel.Name = "IK"
+		local HM = Instance.new("Humanoid",IkModel)
+		HM.Name = "Humanoid"
+		local IKRoot = rig.HumanoidRootPart:Clone()
+		IKRoot.Parent = IkModel
+		if IKRoot:FindFirstChild("Root") then
+			IKRoot:FindFirstChild("Root"):Destroy()
 		end
+		IkModel.PrimaryPart =IKRoot
 	end
-	if not ikRoot then
-		local source = rig:FindFirstChild("HumanoidRootPart")
-		if not source and rig.PrimaryPart and rig.PrimaryPart:IsA("BasePart") then
-			source = rig.PrimaryPart
-		end
-		if source then
-			ikRoot = source:Clone()
-			for _, child in ipairs(ikRoot:GetChildren()) do
-				if child:IsA("Motor6D") or child:IsA("Weld") or child:IsA("WeldConstraint") then
-					child:Destroy()
-				end
-			end
-			if ikRoot:FindFirstChild("Root") then
-				ikRoot:FindFirstChild("Root"):Destroy()
-			end
-			ikRoot.Name = "IK ROOT"
-			ikRoot.Anchored = true
-			ikRoot.CanCollide = false
-			ikRoot.CanTouch = false
-			ikRoot.CanQuery = true
-			ikRoot.CastShadow = false
-			ikRoot.Massless = true
-			ikRoot.Material = Enum.Material.Neon
-			ikRoot.Color = Color3.fromRGB(255, 128, 64)
-			ikRoot.Transparency = 0.45
-			ikRoot:SetAttribute("IKRoot", true)
-			ikRoot.Parent = rig
-		end
-	end
-	local host = ikRoot or rig
-	while host:FindFirstChild(name) do
+	while IkModel:FindFirstChild(name) do
 		counter += 1
 		name = baseName .. counter
 	end
@@ -1045,9 +1021,10 @@ local function createHandle(rig, item, settings)
 	value.Parent = part
 
 	addLabel(part, name)
-	part.Parent = host
-	if autopodviazka == true and host:IsA("BasePart") then
-		attachWithMotor6D(host, part, part.Name)
+	part.Parent = IkModel
+	if autopodviazka ==true then
+
+		attachWithMotor6D(IkModel.HumanoidRootPart,part,part.Name)
 	end
 	return part
 end

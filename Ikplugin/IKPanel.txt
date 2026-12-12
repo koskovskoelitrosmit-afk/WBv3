@@ -12,7 +12,9 @@
       • «Показывать только перетаскиваемую часть»: пока зажата IK-часть мышью —
         все остальные IK-части скрыты (фокус-режим)
       • Фантомный IK ROOT: все IK-части — иерархические ДЕТИ одной Part "IK ROOT";
-        поворот/сдвиг её уносит весь набор (атрибут RootFollow), плюс выравнивание по HumanoidRootPart
+        поворот/сдвиг её уносит весь набор (атрибут RootFollow), плюс выравнивание по HumanoidRootPart;
+        второй чекбокс — «IK ROOT следует за телом» (атрибут BodyFollow, по умолчанию ВКЛ):
+        вращение/перемещение HumanoidRootPart крутит/возит IK ROOT и весь набор за телом
       • Свои IK-цепочки ПРЯМО НА СЦЕНЕ: форма создания (Root+Mid[+End], Target,
         [Pole], [RootControl], [Anchor]) и список существующих цепочек с удалением
         сценных (Config-цепочки показаны, но удаляются только из конфига)
@@ -413,6 +415,7 @@ local transparencySlider = nil
 local shapeButtons = {}
 local _focusCheckbox = nil
 local followCheckbox = nil
+local bodyFollowCheckbox = nil
 local chainsContainer = nil
 local chainsStatus = nil
 local currentRigLabel = nil
@@ -833,7 +836,15 @@ local function create()
 		end)
 	end, 1, "FollowCheckbox")
 
-	local snapButton = makeButton(rootSection, "Выровнять IK ROOT по HumanoidRootPart", false, 2)
+	bodyFollowCheckbox = makeCheckbox(rootSection, "IK ROOT следует за телом (сдвиг + поворот HRP)", true, function(v)
+		eachActiveRig(function(rig)
+			if adapter() and adapter().SetIkRootBodyFollow then
+				adapter().SetIkRootBodyFollow(rig, v)
+			end
+		end)
+	end, 2, "BodyFollowCheckbox")
+
+	local snapButton = makeButton(rootSection, "Выровнять IK ROOT по HumanoidRootPart", false, 3)
 	snapButton.Name = "SnapRootButton"
 	snapButton.Activated:Connect(function()
 		eachActiveRig(function(rig)
@@ -972,6 +983,12 @@ function Panel.Sync()
 			followCheckbox.SetValue(v == true, true)
 		end
 	end
+	if bodyFollowCheckbox and adapter() and adapter().GetIkRootBodyFollow then
+		local ok, v = pcall(adapter().GetIkRootBodyFollow, first)
+		if ok then
+			bodyFollowCheckbox.SetValue(v == true, true)
+		end
+	end
 
 	-- Форма: подсвечиваем атрибут первого рига
 	if ikModel then
@@ -1019,6 +1036,7 @@ function Panel.Destroy()
 	currentRigLabel = nil
 	_focusCheckbox = nil
 	followCheckbox = nil
+	bodyFollowCheckbox = nil
 end
 
 -- ============================================================

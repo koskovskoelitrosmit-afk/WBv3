@@ -27,6 +27,9 @@
       в Explorer одна часть «IK ROOT» содержит весь набор контролов.
       Поворот/сдвиг IK ROOT уносит весь набор (дельта применяется каждый кадр,
       отключается атрибутом rig.IK "RootFollow" = false или чекбоксом в IK-панели).
+      ВРАЩЕНИЕ/СДВИГ ТЕЛА (HumanoidRootPart) тоже уносит IK ROOT и весь набор
+      (дельта тела применяется каждый кадр, атрибут rig.IK "BodyFollow",
+      по умолчанию ВКЛ; чекбокс «IK ROOT следует за телом» в IK-панели).
 
     НАСТРОЙКА ВИДА IK-ЧАСТЕЙ (Config.Appearance в конфиге рига):
       module.Appearance = {
@@ -224,6 +227,7 @@ local getOrCreateIkModel
 local ensureControlPart
 local applyIkStructure
 local rootFollowState = setmetatable({}, { __mode = "k" })
+local bodyFollowState = setmetatable({}, { __mode = "k" })
 
 local cache = setmetatable({}, { __mode = "k" })
 local warned = {}
@@ -267,6 +271,8 @@ end
 local CUSTOM_CHAINS_ATTR = "CustomChains"
 -- Атрибут на rig.IK: двигать ли все IK-части вместе с фантомным IK ROOT
 local ROOT_FOLLOW_ATTR = "RootFollow"
+-- Атрибут на rig.IK: таскать ли IK ROOT (и через него — весь набор) за реальным HumanoidRootPart
+local BODY_FOLLOW_ATTR = "BodyFollow"
 
 -- "Ball" | "Block" | "Cylinder" (строки, Enum.PartType, русские синонимы)
 local function parseShape(value, fallback)
@@ -1688,6 +1694,7 @@ function module.Restore(rig)
 
 	-- не копируем «устаревшую» дельту IK ROOT после повторного включения
 	rootFollowState[rig] = nil
+	bodyFollowState[rig] = nil
 
 	if meta.Spine then
 		for _, bone in meta.Spine.Bones do
@@ -1960,6 +1967,7 @@ end
 -- Так в Explorer получается одна часть «IK ROOT», в которой лежит весь набор контролов;
 -- поворот/сдвиг IK ROOT уносит все части (дельту применяет applyIkRootFollow каждый кадр,
 -- отключается атрибутом rig.IK "RootFollow" = false или чекбоксом в панели IK).
+-- Сдвиг/поворот тела (HumanoidRootPart) уносит IK ROOT (и через него части) — атрибут "BodyFollow", см. applyIkRootFollow.
 local function nestControlsIntoRoot(ikModel)
 	if not ikModel then
 		return
@@ -3126,8 +3134,54 @@ local function solveLimbChain(rig, meta, chain)
 end
 
 -- ============================================================
--- Фантомный IK ROOT: крутишь его — все IK-части едут вместе с ним
+-- Фантомный IK ROOT: крутишь его — все IK-части едут вместе с ним;
+-- крутишь/двигаешь ТЕЛО (HumanoidRootPart) — IK ROOT (и весь набор) тоже едет
 -- ============================================================
+
+-- Настоящая Part тела (НЕ клон внутри rig.IK). Нужна для BodyFollow.
+local function bodyRootOf(rig)
+	if not rig then
+		return nil
+	end
+	local ikModel = rig:FindFirstChild("IK")
+	local body = getRoot(rig)
+	if body and ikModel and body:IsDescendantOf(ikModel) then
+		body = nil
+	end
+	if not body then
+		for _, descendant in ipairs(rig:GetDescendants()) do
+			if descendant:IsA("BasePart") and descendant.Name:match("HumanoidRootPart$") then
+				if not (ikModel and descendant:IsDescendantOf(ikModel)) then
+					return descendant
+				end
+			end
+		end
+	end
+	return body
+end
+
+-- Снимок выделения во viewport (это Selection сервис; в тестовом окружении мокается).
+-- Выделенные юзером части follow-логика НЕ двигает: инструмент выделения уже применяет к ним дельту сам.
+local function selectedSet()
+	local sel = nil
+	local ok, result = pcall(function()
+		return game:GetService("Selection"):Get()
+	end)
+	if ok and type(result) == "table" then
+		sel = {}
+		for _, inst in ipairs(result) do
+			sel[inst] = true
+		end
+	end
+	return sel
+end
+
+local function isSignificantDelta(delta)
+	local posMag = delta.Position.Magnitude
+	local _, angleDelta = delta:ToAxisAngle()
+	return posMag >= 1e-4 or math.abs(angleDelta or 0) >= 1e-4
+end
+
 local function ikModelOf(rig)
 	local ikModel = rig and rig:FindFirstChild("IK")
 	if ikModel and ikModel:IsA("Model") then
@@ -3156,17 +3210,51 @@ local function ikRootFollowEnabled(ikModel)
 	return flag == true
 end
 
--- Применяет дельту сдвинутого IK ROOT ко всем IKControl-частям.
--- Идемпотентно: сохранённая поза обновляется каждый вызов, поэтому
+local function ikBodyFollowEnabled(ikModel)
+	local flag = ikModel and ikModel:GetAttribute(BODY_FOLLOW_ATTR)
+	if flag == nil then
+		return true -- по умолчанию ВКЛ: персонаж крутится/едет в анимации — IK-набор едет тоже
+	end
+	return flag == true
+end
+
+-- Применяет дельту тела (HumanoidRootPart) к IK ROOT, затем дельту сдвинутого
+-- IK ROOT — ко всем IKControl-частям. Дельта тела НИКОГДА не применяется к частям напрямую,
+-- поэтому каждая часть съезжает ровно один раз (никакого «улетания»).
+-- Части, выделенные юзером во viewport, follow-логика не трогает.
+-- Идемпотентно: сохранённые позы обновляются каждый вызов, поэтому
 -- двойной вызов за кадр (Heartbeat + PreRender) не удваивает движение.
 local function applyIkRootFollow(rig)
 	local ikModel = ikModelOf(rig)
 	local ikRoot = ikRootOf(rig)
 	if not ikModel or not ikRoot then
 		rootFollowState[rig] = nil
+		bodyFollowState[rig] = nil
 		return
 	end
 
+	-- 0) ФОЛЛОВ ЗА ТЕЛОМ: дельта реального HumanoidRootPart уносит IK ROOT,
+	--    дальше каскад (шаг 1) разносит её по IK-частям.
+	--    Если сам IK ROOT выделен юзером — за тело его не тянем.
+	local body = bodyRootOf(rig)
+	if body then
+		local bodyNow = body.CFrame
+		local bodyLast = bodyFollowState[rig]
+		bodyFollowState[rig] = bodyNow
+		if ikBodyFollowEnabled(ikModel) and bodyLast then
+			local bodyDelta = bodyNow * bodyLast:Inverse()
+			if isSignificantDelta(bodyDelta) then
+				local sel = selectedSet()
+				if not (sel and sel[ikRoot]) then
+					ikRoot.CFrame = bodyDelta * ikRoot.CFrame
+				end
+			end
+		end
+	else
+		bodyFollowState[rig] = nil
+	end
+
+	-- 1) КАСКАД: дельта сдвинувшегося IK ROOT — ко всем IK-частям
 	local current = ikRoot.CFrame
 	local last = rootFollowState[rig]
 	rootFollowState[rig] = current
@@ -3176,15 +3264,16 @@ local function applyIkRootFollow(rig)
 	end
 
 	local delta = current * last:Inverse()
-	local positionDelta = delta.Position.Magnitude
-	local _, angleDelta = delta:ToAxisAngle()
-	if positionDelta < 1e-4 and math.abs(angleDelta) < 1e-4 then
+	if not isSignificantDelta(delta) then
 		return
 	end
 
+	local sel = selectedSet()
 	for _, desc in ipairs(ikModel:GetDescendants()) do
 		if desc:IsA("BasePart") and desc ~= ikRoot and desc:GetAttribute("IKControl") == true then
-			desc.CFrame = delta * desc.CFrame
+			if not (sel and sel[desc]) then
+				desc.CFrame = delta * desc.CFrame
+			end
 		end
 	end
 end
@@ -3193,7 +3282,7 @@ end
 function module.ResetIkRoot(rig)
 	local ikModel = ikModelOf(rig)
 	local ikRoot = ikRootOf(rig)
-	local body = getRoot(rig)
+	local body = bodyRootOf(rig)
 	if not ikModel or not ikRoot or not body then
 		return false, "не найден IK ROOT или HumanoidRootPart рига"
 	end
@@ -3206,6 +3295,7 @@ function module.ResetIkRoot(rig)
 		end
 	end
 	rootFollowState[rig] = ikRoot.CFrame
+	bodyFollowState[rig] = body.CFrame
 	return true
 end
 
@@ -3226,6 +3316,25 @@ end
 function module.GetIkRootFollow(rig)
 	local ikModel = ikModelOf(rig)
 	return ikRootFollowEnabled(ikModel)
+end
+
+-- Включить/выключить перенос дельты тела (HumanoidRootPart) на IK ROOT (атрибут на rig.IK).
+-- По умолчанию ВКЛ: крутишь/двигаешь персонажа целиком — IK-набор едет за ним.
+function module.SetIkRootBodyFollow(rig, enabled)
+	local ikModel = ikModelOf(rig)
+	if not ikModel then
+		return false
+	end
+	ikModel:SetAttribute(BODY_FOLLOW_ATTR, enabled == true)
+	-- не накапливаем устаревшую дельту, пока выключено
+	local body = bodyRootOf(rig)
+	bodyFollowState[rig] = body and body.CFrame or nil
+	return true
+end
+
+function module.GetIkRootBodyFollow(rig)
+	local ikModel = ikModelOf(rig)
+	return ikBodyFollowEnabled(ikModel)
 end
 
 -- Все IK-части рига (для GUI: прозрачность / размер / форма / solo)

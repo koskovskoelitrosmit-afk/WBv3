@@ -14,7 +14,10 @@
       • Фантомный IK ROOT: все IK-части — иерархические ДЕТИ одной Part "IK ROOT";
         поворот/сдвиг её уносит весь набор (атрибут RootFollow), плюс выравнивание по HumanoidRootPart;
         второй чекбокс — «IK ROOT следует за телом» (атрибут BodyFollow, по умолчанию ВКЛ):
-        вращение/перемещение HumanoidRootPart крутит/возит IK ROOT и весь набор за телом
+        вращение/перемещение HumanoidRootPart крутит/возит IK ROOT и весь набор за телом;
+        третий чекбокс — «IK ROOT — сустав анимации» (атрибут RootJoint, по умолчанию ВЫКЛ):
+        фантомный IK ROOT становится Motor6D-суставом между телом и набором и появляется
+        в редакторе анимаций как общая анимированная часть
       • Свои IK-цепочки ПРЯМО НА СЦЕНЕ: форма создания (Root+Mid[+End], Target,
         [Pole], [RootControl], [Anchor]) и список существующих цепочек с удалением
         сценных (Config-цепочки показаны, но удаляются только из конфига)
@@ -416,6 +419,7 @@ local shapeButtons = {}
 local _focusCheckbox = nil
 local followCheckbox = nil
 local bodyFollowCheckbox = nil
+local rootJointCheckbox = nil
 local chainsContainer = nil
 local chainsStatus = nil
 local currentRigLabel = nil
@@ -844,7 +848,15 @@ local function create()
 		end)
 	end, 2, "BodyFollowCheckbox")
 
-	local snapButton = makeButton(rootSection, "Выровнять IK ROOT по HumanoidRootPart", false, 3)
+	rootJointCheckbox = makeCheckbox(rootSection, "«IK ROOT» — сустав анимации (общая часть, Motor6D)", false, function(v)
+		eachActiveRig(function(rig)
+			if adapter() and adapter().SetIkRootJoint then
+				adapter().SetIkRootJoint(rig, v)
+			end
+		end)
+	end, 3, "RootJointCheckbox")
+
+	local snapButton = makeButton(rootSection, "Выровнять IK ROOT по HumanoidRootPart", false, 4)
 	snapButton.Name = "SnapRootButton"
 	snapButton.Activated:Connect(function()
 		eachActiveRig(function(rig)
@@ -989,6 +1001,12 @@ function Panel.Sync()
 			bodyFollowCheckbox.SetValue(v == true, true)
 		end
 	end
+	if rootJointCheckbox and adapter() and adapter().GetIkRootJoint then
+		local ok, v = pcall(adapter().GetIkRootJoint, first)
+		if ok then
+			rootJointCheckbox.SetValue(v == true, true)
+		end
+	end
 
 	-- Форма: подсвечиваем атрибут первого рига
 	if ikModel then
@@ -1037,6 +1055,7 @@ function Panel.Destroy()
 	_focusCheckbox = nil
 	followCheckbox = nil
 	bodyFollowCheckbox = nil
+	rootJointCheckbox = nil
 end
 
 -- ============================================================

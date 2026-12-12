@@ -169,11 +169,27 @@ local function getRoot(rig)
 		return rig.PrimaryPart
 	end
 	for _, descendant in rig:GetDescendants() do
-		if descendant:IsA("BasePart") and descendant.Name == "HumanoidRootPart" then
+		if descendant:IsA("BasePart") and descendant.Name == "HumanoidRootPart" and descendant:GetAttribute("IKRoot") ~= true then
 			return descendant
 		end
 	end
 	return rig:FindFirstChildWhichIsA("BasePart", true)
+end
+
+-- Фантомный IK ROOT внутри rig.IK: PrimaryPart либо Part с атрибутом IKRoot
+local function findPhantomRoot(IkModel)
+	if not IkModel then
+		return nil
+	end
+	if IkModel.PrimaryPart and IkModel.PrimaryPart:IsA("BasePart") then
+		return IkModel.PrimaryPart
+	end
+	for _, descendant in ipairs(IkModel:GetDescendants()) do
+		if descendant:IsA("BasePart") and descendant:GetAttribute("IKRoot") == true then
+			return descendant
+		end
+	end
+	return nil
 end
 
 local function meshOf(bone)
@@ -980,6 +996,8 @@ local function createHandle(rig, item, settings)
 		local HM = Instance.new("Humanoid",IkModel)
 		HM.Name = "Humanoid"
 		local IKRoot = rig.HumanoidRootPart:Clone()
+		IKRoot.Name = "IK ROOT"
+		IKRoot:SetAttribute("IKRoot", true)
 		IKRoot.Parent = IkModel
 		if IKRoot:FindFirstChild("Root") then
 			IKRoot:FindFirstChild("Root"):Destroy()
@@ -1023,8 +1041,10 @@ local function createHandle(rig, item, settings)
 	addLabel(part, name)
 	part.Parent = IkModel
 	if autopodviazka ==true then
-
-		attachWithMotor6D(IkModel.HumanoidRootPart,part,part.Name)
+		local phantomRoot = findPhantomRoot(IkModel)
+		if phantomRoot then
+			attachWithMotor6D(phantomRoot, part, part.Name)
+		end
 	end
 	return part
 end

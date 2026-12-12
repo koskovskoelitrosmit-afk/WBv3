@@ -30,6 +30,10 @@
       ВРАЩЕНИЕ/СДВИГ ТЕЛА (HumanoidRootPart) тоже уносит IK ROOT и весь набор
       (дельта тела применяется каждый кадр, атрибут rig.IK "BodyFollow",
       по умолчанию ВКЛ; чекбокс «IK ROOT следует за телом» в IK-панели).
+      Общая анимированная часть «IK ROOT»: атрибут rig.IK "RootJoint" = true
+      (чекбокс «IK ROOT — сустав анимации (Motor6D)» в IK-панели) превращает
+      фантомный IK ROOT в Motor6D-сустав между телом и набором — в редакторе
+      анимаций появляется общая часть, её поза (Transform) и есть ключ сустава.
 
     НАСТРОЙКА ВИДА IK-ЧАСТЕЙ (Config.Appearance в конфиге рига):
       module.Appearance = {
@@ -273,6 +277,11 @@ local CUSTOM_CHAINS_ATTR = "CustomChains"
 local ROOT_FOLLOW_ATTR = "RootFollow"
 -- Атрибут на rig.IK: таскать ли IK ROOT (и через него — весь набор) за реальным HumanoidRootPart
 local BODY_FOLLOW_ATTR = "BodyFollow"
+-- Атрибут на rig.IK: IK ROOT — сустав анимации (Motor6D между телом и набором)
+local ROOT_JOINT_ENABLED_ATTR = "RootJoint"
+-- Атрибут на Motor6D-суставе IK ROOT
+local ROOT_JOINT_ATTR = "IKRootJoint"
+local ROOT_JOINT_NAME = "IKRootJoint"
 
 -- "Ball" | "Block" | "Cylinder" (строки, Enum.PartType, русские синонимы)
 local function parseShape(value, fallback)
@@ -1911,19 +1920,31 @@ end
 -- это ЧАСТЬ ТЕЛА рига — покрутив его, ты поворачиваешь все IK-части разом.
 local IK_ROOT_ATTR = "IKRoot"
 
-local function styleIkRoot(ikModel)
-	local ikRoot = nil
-	if ikModel.PrimaryPart and ikModel.PrimaryPart:IsA("BasePart") then
-		ikRoot = ikModel.PrimaryPart
+-- Фантомный IK ROOT внутри rig.IK: PrimaryPart, иначе — Part с атрибутом IKRoot
+local function findIkRootPart(ikModel)
+	if not ikModel then
+		return nil
 	end
-	if not ikRoot then
-		ikRoot = findPartBySuffix(ikModel, "HumanoidRootPart")
-		if ikRoot then
-			ikModel.PrimaryPart = ikRoot
+	local primary = ikModel.PrimaryPart
+	if primary and primary:IsA("BasePart") then
+		return primary
+	end
+	for _, desc in ipairs(ikModel:GetDescendants()) do
+		if desc:IsA("BasePart") and desc:GetAttribute(IK_ROOT_ATTR) == true then
+			return desc
 		end
 	end
+	return nil
+end
+
+local function styleIkRoot(ikModel)
+	local ikRoot = findIkRootPart(ikModel)
 	if not ikRoot then
 		return nil
+	end
+	-- фантом всегда называется "IK ROOT" (миграция старых фантомов с именем HumanoidRootPart)
+	if ikRoot.Name ~= "IK ROOT" then
+		ikRoot.Name = "IK ROOT"
 	end
 
 	ikRoot.Anchored = true
@@ -1972,7 +1993,7 @@ local function nestControlsIntoRoot(ikModel)
 	if not ikModel then
 		return
 	end
-	local ikRoot = (ikModel.PrimaryPart and ikModel.PrimaryPart:IsA("BasePart")) and ikModel.PrimaryPart or findPartBySuffix(ikModel, "HumanoidRootPart")
+	local ikRoot = findIkRootPart(ikModel)
 	if not ikRoot then
 		return
 	end
@@ -2014,6 +2035,7 @@ getOrCreateIkModel = function(rig)
 	if ikRoot:FindFirstChild("Root") then
 		ikRoot:FindFirstChild("Root"):Destroy()
 	end
+	ikRoot.Name = "IK ROOT"
 	ikRoot.Parent = ikModel
 	ikModel.PrimaryPart = ikRoot
 	styleIkRoot(ikModel)
@@ -2132,9 +2154,9 @@ applyIkStructure = function(rig, ikModel, entries)
 		return
 	end
 
-	local defaultRoot = findPartBySuffix(ikModel, "HumanoidRootPart")
+	local defaultRoot = findIkRootPart(ikModel)
 	if not defaultRoot then
-		warn("[BoneSpineAdapter] Не найден HumanoidRootPart внутри rig.IK!")
+		warn("[BoneSpineAdapter] Не найден IK ROOT внутри rig.IK!")
 		return
 	end
 
@@ -2147,9 +2169,14 @@ applyIkStructure = function(rig, ikModel, entries)
 
 			if parentName and parentName ~= "" then
 				parentPart = findDeep(ikModel, parentName, "BasePart") or findPartBySuffix(ikModel, parentName)
+				-- исторические Config знают фантом под старым именем "HumanoidRootPart" —
+				-- теперь он называется "IK ROOT" и это он же
+				if not parentPart and parentName == "HumanoidRootPart" then
+					parentPart = defaultRoot
+				end
 				if not parentPart then
 					warn(string.format(
-						"[BoneSpineAdapter] IkStructure: родитель '%s' для '%s' не найден в rig.IK, привязываю к HumanoidRootPart",
+						"[BoneSpineAdapter] IkStructure: родитель '%s' для '%s' не найден в rig.IK, привязываю к IK ROOT",
 						tostring(parentName),
 						part.Name
 						))
@@ -2400,7 +2427,7 @@ function module.EnsureControls(rig)
 			))
 	end
 	for _, chain in meta.Chains do
-		local parentInIk = chain.RootControl and getStructureParentName(rig, chain.RootControl.Name) or "HumanoidRootPart"
+		local parentInIk = chain.RootControl and getStructureParentName(rig, chain.RootControl.Name) or "IK ROOT"
 		print(string.format(
 			"  %s %s: %s -> %s | target=%s | pole=%s | root=%s (parent=%s)",
 			chain.Kind,
@@ -3196,7 +3223,7 @@ local function ikRootOf(rig)
 	if primary and primary:IsA("BasePart") then
 		return primary
 	end
-	return ikModel and findPartBySuffix(ikModel, "HumanoidRootPart") or nil
+	return ikModel and findIkRootPart(ikModel) or nil
 end
 
 module.GetIkModel = ikModelOf
@@ -3218,6 +3245,31 @@ local function ikBodyFollowEnabled(ikModel)
 	return flag == true
 end
 
+-- Motor6D-сустав, превращающий IK ROOT в сустав анимации (создаётся по кнопке/чекбоксу,
+-- см. module.SetIkRootJoint). В режиме сустава позу IK ROOT считает движок (C0/Transform),
+-- поэтому body-follow отключается — иначе Motor6D и фоллов драться за один CFrame.
+local function ikRootJointOf(ikModel)
+	if not ikModel then
+		return nil
+	end
+	for _, desc in ipairs(ikModel:GetDescendants()) do
+		if desc:IsA("Motor6D") and desc:GetAttribute(ROOT_JOINT_ATTR) == true then
+			return desc
+		end
+	end
+	return nil
+end
+
+local function ikRootJointEnabled(ikModel)
+	if not ikModel then
+		return false
+	end
+	if ikModel:GetAttribute(ROOT_JOINT_ENABLED_ATTR) ~= true then
+		return false
+	end
+	return ikRootJointOf(ikModel) ~= nil
+end
+
 -- Применяет дельту тела (HumanoidRootPart) к IK ROOT, затем дельту сдвинутого
 -- IK ROOT — ко всем IKControl-частям. Дельта тела НИКОГДА не применяется к частям напрямую,
 -- поэтому каждая часть съезжает ровно один раз (никакого «улетания»).
@@ -3236,7 +3288,8 @@ local function applyIkRootFollow(rig)
 	-- 0) ФОЛЛОВ ЗА ТЕЛОМ: дельта реального HumanoidRootPart уносит IK ROOT,
 	--    дальше каскад (шаг 1) разносит её по IK-частям.
 	--    Если сам IK ROOT выделен юзером — за тело его не тянем.
-	local body = bodyRootOf(rig)
+	local jointMode = ikRootJointEnabled(ikModel)
+	local body = (not jointMode) and bodyRootOf(rig) or nil
 	if body then
 		local bodyNow = body.CFrame
 		local bodyLast = bodyFollowState[rig]
@@ -3296,6 +3349,15 @@ function module.ResetIkRoot(rig)
 	end
 	rootFollowState[rig] = ikRoot.CFrame
 	bodyFollowState[rig] = body.CFrame
+
+	-- в режиме сустава: сбрасываем позу Motor6D в покой (Transform = 0),
+	-- иначе движок вернёт старую позу на следующем же кадре
+	local joint = ikRootJointOf(ikModel)
+	if joint then
+		joint.Transform = CFrame.new()
+		joint.C0 = CFrame.new()
+		joint.C1 = CFrame.new()
+	end
 	return true
 end
 
@@ -3335,6 +3397,62 @@ end
 function module.GetIkRootBodyFollow(rig)
 	local ikModel = ikModelOf(rig)
 	return ikBodyFollowEnabled(ikModel)
+end
+
+-- «IK ROOT» — сустав анимации: Motor6D между реальным HumanoidRootPart и IK ROOT.
+-- В редакторе анимаций появляется общая часть (поза сустава = Transform анимации):
+-- крутишь/возишь её — весь IK-набор позируется как один сустав.
+-- Часть перестаёт быть якорной (суставом управляет движок); IK ROOT по-прежнему
+-- переносит сдвиг на все IK-части каскадом (RootFollow) — поэтому набор едет за суставом.
+-- При выключении сустав удаляется, якорность фантома восстанавливается.
+function module.SetIkRootJoint(rig, enabled)
+	local ikModel = ikModelOf(rig)
+	local ikRoot = ikRootOf(rig)
+	if not ikModel or not ikRoot then
+		return false, "не найден rig.IK или IK ROOT"
+	end
+
+	if enabled then
+		local body = bodyRootOf(rig)
+		if not body then
+			return false, "не найден HumanoidRootPart тела для привязки"
+		end
+		-- не должно быть двух суставов разом
+		local old = ikRootJointOf(ikModel)
+		if old then
+			old:Destroy()
+		end
+		-- сустав управляет позой — часть не может быть якорной
+		ikRoot.Anchored = false
+		local joint = Instance.new("Motor6D")
+		joint.Name = ROOT_JOINT_NAME
+		joint.Part0 = body
+		joint.Part1 = ikRoot
+		-- поза «как сейчас»: тело * C0 == IK ROOT, Transform = 0
+		joint.C0 = body.CFrame:Inverse() * ikRoot.CFrame
+		joint.C1 = CFrame.new()
+		joint.Transform = CFrame.new()
+		joint:SetAttribute(ROOT_JOINT_ATTR, true)
+		joint.Parent = ikModel
+		ikModel:SetAttribute(ROOT_JOINT_ENABLED_ATTR, true)
+	else
+		local joint = ikRootJointOf(ikModel)
+		if joint then
+			joint:Destroy()
+		end
+		ikRoot.Anchored = true
+		ikModel:SetAttribute(ROOT_JOINT_ENABLED_ATTR, false)
+	end
+	-- состояния запоминаем заново, чтобы ничего не «накопилось» со старого режима
+	local body = bodyRootOf(rig)
+	bodyFollowState[rig] = body and body.CFrame or nil
+	rootFollowState[rig] = ikRoot.CFrame
+	return true
+end
+
+function module.GetIkRootJoint(rig)
+	local ikModel = ikModelOf(rig)
+	return ikRootJointEnabled(ikModel)
 end
 
 -- Все IK-части рига (для GUI: прозрачность / размер / форма / solo)

@@ -74,6 +74,7 @@
               Name    = "Antenna",          -- имя (для логов и панели)
               Bone    = "AntennaBone",      -- кость (Bone), которая будет целиться в контрол — обязательно
               Control = "AntennaControl",   -- имя создаваемого IK-контрола — обязательно
+              Pole    = "AntennaPole",      -- необязательный второй контрол («колено»): крен кости вокруг оси aim
               -- необязательные:
               Color   = "00FFAA",           -- цвет контрола ("RRGGBB" или Color3)
               Shape   = "Ball",             -- "Ball" | "Block" | "Cylinder"
@@ -81,10 +82,13 @@
               Transparency = 0.15,
           },
       }
-      Работает как «однокостный IK»: контрол тащишь мышью, кость поворачивается
-      к нему (swing-захват, позиция кости не двигается, скрут произвольный).
-      Покойное положение контрола — на конце кости в покое.
-      Если у кости есть дочерняя кость — контрол целится по оси к ней;
+      Работает как «однокостный IK»: контрол Target тащишь мышью, кость поворачивается
+      к нему (позиция кости не двигается). Без Pole скрут (twist) остаётся из покоя.
+      Если задан Pole — второй контрол полностью определяет ориентацию кости:
+      Target = «куда смотрит кость», Pole = «какой стороной она туда смотрит»
+      (как колено в цепочках, только для одной кости).
+      Покойное положение контролов — на конце кости в покое (при twist = 0, identity).
+      Если у кости есть дочерняя кость — Target целится по оси к ней;
       иначе (висячее окончание) — по оси от родительской кости (или взгляду кости).
       Пусто/отсутствует = одиночных частей нет.
 ]]
@@ -1514,6 +1518,29 @@ local function bindSingles(rig, meta, claimed)
 					local aimLength = childLength or 1.5
 					local aimLocal = restCF:VectorToObjectSpace(axisWorld)
 
+					-- Необязательный Pole-контрол («промежуточная часть», работает как колено):
+					-- Target задаёт направление кости, Pole — её крен (twist) вокруг этой оси.
+					-- Покойный полюс кладём перпендикулярно оси (Up, иначе Right): в покое twist = 0.
+					local poleName = type(def.Pole) == "string" and def.Pole ~= "" and def.Pole or nil
+					local poleLocal = nil
+					local poleRestPoint = nil
+					if poleName then
+						local upWorld = restCF.UpVector
+						local ref = upWorld - axisWorld * upWorld:Dot(axisWorld)
+						if ref.Magnitude < 1e-4 then
+							local rightWorld = restCF.RightVector
+							ref = rightWorld - axisWorld * rightWorld:Dot(axisWorld)
+						end
+						if ref.Magnitude < 1e-4 then
+							table.insert(meta.Warnings, "Single '" .. name .. "': Pole задан, но опорная ось вырождена — полюс пропущен")
+							poleName = nil
+						else
+							local poleRestDir = ref.Unit
+							poleLocal = restCF:VectorToObjectSpace(poleRestDir)
+							poleRestPoint = restCF.Position + poleRestDir * aimLength
+						end
+					end
+
 					out[#out + 1] = {
 						Name = name,
 						Bone = bone,
@@ -1521,6 +1548,9 @@ local function bindSingles(rig, meta, claimed)
 						Control = controlName,
 						AimLocal = aimLocal,
 						RestAimPoint = restCF.Position + axisWorld * aimLength,
+						Pole = poleName,
+						PoleLocal = poleLocal,
+						PoleRestPoint = poleRestPoint,
 						Color = def.Color,
 						Shape = def.Shape,
 						Size = tonumber(def.Size),
@@ -1996,6 +2026,7 @@ local KIND_TO_APPEARANCE = {
 	CustomPole = "Pole",
 	CustomRoot = "Root",
 	Single = "Target",
+	SinglePole = "Pole",
 }
 
 -- Этап 1: Создаёт или возвращает Part контрола внутри rig.IK (БЕЗ немедленной привязки Motor6D,
@@ -2309,6 +2340,23 @@ function module.EnsureControls(rig)
 			)
 			if not p then return false, err end
 			single.Part = p
+
+			-- Необязательный Pole-контрол (работает как колено): задаёт крен кости
+			if single.Pole and single.PoleRestPoint then
+				local poleColor = limbColor("Pole", "Leg", CFG.Colors.Pole.Leg)
+				local poleSize = (type(single.Size) == "number" and single.Size > 0) and single.Size * 0.7 or appSizes.Pole
+				local pp, perr = make(
+					single.Pole,
+					CFrame.new(single.PoleRestPoint),
+					poleColor,
+					poleSize,
+					singleShape,
+					singleTransparency,
+					"SinglePole"
+				)
+				if not pp then return false, perr end
+				single.PolePart = pp
+			end
 		end
 	end
 
@@ -2359,11 +2407,12 @@ function module.EnsureControls(rig)
 	end
 	for _, single in ipairs(meta.Singles or {}) do
 		print(string.format(
-			"  Single %s: %s -> control=%s",
+			"  Single %s: %s -> control=%s%s",
 			tostring(single.Name),
 			tostring(single.BoneName),
-			tostring(single.Control)
-			))
+			tostring(single.Control),
+			single.Pole and (" pole=" .. tostring(single.Pole)) or ""
+		))
 	end
 	for _, warning in meta.Warnings do
 		warn("[BoneSpineAdapter] " .. warning)
@@ -3424,7 +3473,10 @@ end
 -- ============================================================
 -- SolveRig: Спина -> DK -> Голова -> Ноги и Руки -> Свои цепочки
 -- ============================================================
--- Одиночные IK: кость поворачивается к контролу (swing без скрута, позиция не двигается)
+-- Одиночные IK: кость поворачивается к контролу (позиция не двигается).
+-- Target задаёт swing кости; необязательный Pole задаёт крен (twist) вокруг оси aim:
+-- после swing опорная ось полюса доворачивается вокруг targetDir так, чтобы
+-- «смотреть» на Pole-контрол (ближняя к нему сторона кости), как колено в цепочках.
 local function solveSingles(rig, meta)
 	for _, single in ipairs(meta.Singles or {}) do
 		local bone = single.Bone
@@ -3453,11 +3505,37 @@ local function solveSingles(rig, meta)
 					else
 						swing = CFrame.fromAxisAngle(axis.Unit, math.acos(dot))
 					end
-					--Swing применяем вокруг собственного origin кости:
-					--  Transform = конjugация swing в локальную систему покоя (только поворот,
+
+					local total = swing
+					-- Необязательный Pole: доворот вокруг оси aim (signed angle между
+					-- перпендикулярами к targetDir — «где оказалась опорная ось» → «куда полюс»).
+					if single.Pole and single.PoleLocal then
+						local poleControl = getControl(rig, single.Pole)
+						if poleControl then
+							local poleDir = poleControl.Position - from
+							local polePerp = poleDir - targetDir * poleDir:Dot(targetDir)
+							if polePerp.Magnitude > 1e-3 then
+								local restPoleWorld = restCF:VectorToWorldSpace(single.PoleLocal)
+								local rPole = swing * restPoleWorld
+								local rPerp = rPole - targetDir * rPole:Dot(targetDir)
+								if rPerp.Magnitude > 1e-6 then
+									local twist = math.atan2(
+										rPerp:Cross(polePerp):Dot(targetDir),
+										rPerp:Dot(polePerp)
+									)
+									if math.abs(twist) > 1e-6 then
+										total = CFrame.fromAxisAngle(targetDir, twist) * swing
+									end
+								end
+							end
+						end
+					end
+
+					-- Swing/twist применяем вокруг собственного origin кости:
+					--  Transform = конjugация в локальную систему покоя (только поворот,
 					--  как rootRotation в solveLimbChain) — кость не смещается, только крутится.
 					local restRot = restCF.Rotation
-					bone.Transform = restRot:Inverse() * swing * restRot
+					bone.Transform = restRot:Inverse() * total * restRot
 				end
 			end
 		end

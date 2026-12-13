@@ -105,7 +105,8 @@
       module.Groups = {
           {
               Name    = "HornPair",     -- имя (для логов и панели)
-              Bones   = { "HornBoneL", "HornBoneR" },  -- список костей — обязательно (минимум 1)
+              Bones   = { "HornBoneL", "HornBoneR" },  -- список костей — обязательно (минимум 1);
+                                          --   можно и Bones = "BoneName", и алиас Bone = { ... } / Bone = "BoneName"
               Control = "HornControl",   -- имя создаваемого IK-контрола — обязательно
               Driver  = nil,             -- необязательно: ведущая кость из Bones (по умолчанию первая в списке)
               Pole    = "HornPole",      -- необязательный второй контрол («колено»): крен всей группы вокруг оси aim
@@ -1619,11 +1620,23 @@ local function bindGroups(rig, meta, claimed)
 		if type(def) == "table" then
 			local name = tostring(def.Name or def.Control or "Group")
 			local controlName = def.Control
+			-- Кости: Bones = {"a", "b"} (основной вариант), Bones = "a" (одна кость),
+			-- либо алиас Bone = "a" / Bone = {"a", "b"} — как у Singles.
 			local bonesDef = def.Bones
+			if type(bonesDef) == "string" then
+				bonesDef = { bonesDef }
+			elseif type(bonesDef) ~= "table" or #bonesDef == 0 then
+				local alias = def.Bone
+				if type(alias) == "string" then
+					bonesDef = { alias }
+				elseif type(alias) == "table" then
+					bonesDef = alias
+				end
+			end
 			if type(controlName) ~= "string" or controlName == "" then
 				table.insert(meta.Warnings, "Group '" .. name .. "': Control (имя создаваемого контрола) не задан")
 			elseif type(bonesDef) ~= "table" or #bonesDef == 0 then
-				table.insert(meta.Warnings, "Group '" .. name .. "': Bones (список костей) не задан или пуст")
+				table.insert(meta.Warnings, "Group '" .. name .. "': Bones (список костей) не задан или пуст — пиши Bones = { \"Кость1\", \"Кость2\" }")
 			else
 				local bones = {}
 				for _, boneName in ipairs(bonesDef) do

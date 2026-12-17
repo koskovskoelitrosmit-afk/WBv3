@@ -1,6 +1,6 @@
 --!nonstrict
 --[[
-    Tools / IKToggle  3.0.0-unified (Без Record IK / Bake IK)
+    Tools / IKToggle  3.1.0-unified (Без Record IK / Bake IK)
 
     Режим Live-IK внутри MoonAnimator:
       Вся логика спины, DK, головы, ног и рук теперь объединённо работает
@@ -10,6 +10,8 @@
     ОДНА УНИВЕРСАЛЬНАЯ КНОПКА «Toggle IK» (раньше были отдельные «Toggle IK» и «Toggle Multi»):
       • Выделено несколько ригов (или несколько моделей/потомков ригов) — включает/выключает
         IK СРАЗУ НА ВСЕХ них (multi-режим).
+      • Выделена МОДЕЛЬ-КОНТЕЙНЕР со вложенными ригами (например, риг сцены с несколькими
+        персонажами внутри) — IK включается/выключается НА ВСЕХ вложенных ригах разом.
       • Выделен один риг — включает/выключает IK на нём (single-режим).
       • Ничего не выделено — действует на ВСЕ риги сцены (модели с Humanoid либо с Config
         в workspace): если хоть один не активен — включаются все, если все активны — выключаются все.
@@ -39,7 +41,7 @@ local BoneHandle = global.utils.IKBoneHandle
 local RunService = game:GetService("RunService")
 local SelectionService = game:GetService("Selection")
 
-print("[IK Toggle] 3.0.0-unified | spine+limbs="
+print("[IK Toggle] 3.1.0-unified | spine+limbs="
 	.. tostring(SpineAdapter and SpineAdapter.Version or "MISSING")
 	.. " | attach=" .. tostring(Attach and Attach.Version or "MISSING"))
 
@@ -160,26 +162,96 @@ local function isIkModel(model)
 	return model.Name == "IK" and model.Parent ~= nil and model.Parent:IsA("Model")
 end
 
--- Риг для произвольного выделенного объекта (Model → сам риг, потомок → родительский риг)
-local function findRigFor(item)
-	if item:IsA("Model") then
-		if isIkModel(item) then
-			return item.Parent
+-- Признак «рига»: модель с Config или Humanoid (служебные IK-модели не в счёт)
+local function isRigLike(model)
+	return model:IsA("Model")
+		and not isIkModel(model)
+		and (model:FindFirstChild("Config") ~= nil or model:FindFirstChildOfClass("Humanoid") ~= nil)
+end
+
+-- Все ВЛОЖЕННЫЕ риги контейнера (сам контейнер не считается;
+-- риг, вложенный в другой риг, засчитывается только как внешний), отсортированы по имени
+local function descendantRigs(container)
+	local rigs = {}
+	for _, obj in ipairs(container:GetDescendants()) do
+		if isRigLike(obj) then
+			local nested = false
+			local p = obj.Parent
+			while p and p ~= container do
+				if isRigLike(p) then
+					nested = true
+					break
+				end
+				p = p.Parent
+			end
+			if not nested then
+				table.insert(rigs, obj)
+			end
 		end
-		return item
+	end
+	table.sort(rigs, function(a, b)
+		return a:GetFullName() < b:GetFullName()
+	end)
+	return rigs
+end
+
+-- Все риги, которые «стоят за» выделенным объектом:
+--   • служебная IK-модель → её родительский риг
+--   • сама модель-риг → она же (вложенность не раскрывается, чтобы риг в риге не двоился)
+--   • потомок рига → ближайший риг-предок
+--   • модель-контейнер без признаков рига (риг сцены с несколькими персонажами) → ВСЕ вложенные риги
+local function findRigsFor(item)
+	if item:IsA("Model") and isIkModel(item) then
+		local parent = item.Parent
+		if parent and parent:IsA("Model") then
+			return { parent }
+		end
+		return {}
 	end
 
+	local chain = {}
+	if item:IsA("Model") then
+		table.insert(chain, item)
+	end
 	local ancestor = item:FindFirstAncestorOfClass("Model")
 	while ancestor do
-		if isIkModel(ancestor) then
-			return ancestor.Parent
-		end
-		if ancestor:FindFirstChild("Config") or ancestor:FindFirstChildOfClass("Humanoid") then
-			return ancestor
-		end
+		table.insert(chain, ancestor)
 		ancestor = ancestor:FindFirstAncestorOfClass("Model")
 	end
 
+	for _, model in ipairs(chain) do
+		if isIkModel(model) then
+			local parent = model.Parent
+			if parent and parent:IsA("Model") then
+				return { parent }
+			end
+		end
+		if isRigLike(model) then
+			return { model }
+		end
+	end
+
+	-- Ближайшая модель не является ригом: возможно, это контейнер с ригами внутри
+	local top = chain[1]
+	if top then
+		local found = descendantRigs(top)
+		if #found > 0 then
+			return found
+		end
+		-- Старый fallback: пусть сам «как бы риг» — EnsureControls выдаст предупреждение, если нет
+		return { top }
+	end
+
+	return {}
+end
+
+-- Риг для произвольного выделенного объекта: единственный риг → он,
+-- контейнер/сцена → nil (объект не принадлежит одному ригу)
+local function findRigFor(item)
+	local rigs = findRigsFor(item)
+	if #rigs == 1 then
+		return rigs[1]
+	end
 	return nil
 end
 
@@ -187,27 +259,22 @@ end
 local function getSelectedRigs()
 	local rigs, seen = {}, {}
 	for _, item in SelectionService:Get() do
-		local rig = findRigFor(item)
-		if rig and not seen[rig] then
-			seen[rig] = true
-			table.insert(rigs, rig)
+		for _, rig in ipairs(findRigsFor(item)) do
+			if not seen[rig] then
+				seen[rig] = true
+				table.insert(rigs, rig)
+			end
 		end
 	end
+	table.sort(rigs, function(a, b)
+		return a:GetFullName() < b:GetFullName()
+	end)
 	return rigs
 end
 
 -- Все риги сцены (модели с Humanoid или Config в workspace), кроме служебных моделей rig.IK
 local function getAllSceneRigs()
-	local rigs, seen = {}, {}
-	for _, obj in workspace:GetDescendants() do
-		if obj:IsA("Model") and not isIkModel(obj) and not seen[obj] then
-			if obj:FindFirstChildOfClass("Humanoid") ~= nil or obj:FindFirstChild("Config") ~= nil then
-				seen[obj] = true
-				table.insert(rigs, obj)
-			end
-		end
-	end
-	return rigs
+	return descendantRigs(workspace)
 end
 
 -- Цели для переключателя Toggle IK: выделенные риги, иначе ВСЕ риги сцены
@@ -633,8 +700,15 @@ end
 local function groupSelectionByRig()
 	local selection = SelectionService:Get()
 	local byRig, rigs = {}, {}
+	local warnedContainers = 0
 	for _, item in selection do
-		local rig = findRigFor(item)
+		local candidates = findRigsFor(item)
+		if #candidates > 1 then
+			-- Выделен контейнер с несколькими ригами: объект нельзя отнести к одному ригу
+			warnedContainers += 1
+			continue
+		end
+		local rig = candidates[1]
 		if rig then
 			if not byRig[rig] then
 				byRig[rig] = {}
@@ -644,6 +718,9 @@ local function groupSelectionByRig()
 				table.insert(byRig[rig], item)
 			end
 		end
+	end
+	if warnedContainers > 0 then
+		warn("[IK Toggle] выделена модель-контейнер с несколькими ригами — для хэндлов выдели объект внутри конкретного рига")
 	end
 	return rigs, byRig
 end

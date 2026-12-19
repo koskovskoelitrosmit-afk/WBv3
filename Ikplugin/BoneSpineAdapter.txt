@@ -1,6 +1,6 @@
 --!nonstrict
 --[[
-    Utils / BoneSpineAdapter  2.2.0-unified (Спина + DK + Голова + Ноги + Руки + Свои цепочки)
+    Utils / BoneSpineAdapter  2.3.0-unified (Спина + DK + Голова + Ноги + Руки + Свои цепочки)
 
     ЕДИНЫЙ модуль костного IK для рига (логика встроена сюда, а не в надстройку):
       1. Спина (SpineChain): FABRIK + скручивание (Twist) + приоритет поясницы (LumbarPriority)
@@ -84,7 +84,9 @@
               Bone    = "AntennaBone",      -- кость (Bone), которая будет целиться в контрол — обязательно
               Control = "AntennaControl",   -- имя создаваемого IK-контрола — обязательно
               Pole    = "AntennaPole",      -- необязательный второй контрол («колено»): крен кости вокруг оси aim
+              Base    = "AntennaBase",      -- необязательный ТРЕТИЙ контрол у основания кости: переносит кость целиком
               -- необязательные:
+              BaseColor = "FFAA00",          -- цвет Base-контрола ("RRGGBB" или Color3)
               Color   = "00FFAA",           -- цвет контрола ("RRGGBB" или Color3)
               Shape   = "Ball",             -- "Ball" | "Block" | "Cylinder"
               Size    = 0.5,                -- размер контрола в studs
@@ -92,7 +94,10 @@
           },
       }
       Работает как «однокостный IK»: контрол Target тащишь мышью, кость поворачивается
-      к нему (позиция кости не двигается). Без Pole скрут (twist) остаётся из покоя.
+      к нему. Без Pole скрут (twist) остаётся из покоя.
+      Если задан Base — третья часть у ОСНОВАНИЯ кости: тащишь её, и кость (вместе со
+      всеми костями-потомками) переносится жёстко, сохраняя нацеленность на Control.
+      Base ничего не вращает и не тянет меш за вершинами «резиново»: это чистый перенос.
       Если задан Pole — второй контрол полностью определяет ориентацию кости:
       Target = «куда смотрит кость», Pole = «какой стороной она туда смотрит»
       (как колено в цепочках, только для одной кости).
@@ -130,7 +135,7 @@
 ]]
 
 local module = {}
-module.Version = "2.2.0-unified"
+module.Version = "2.3.0-unified"
 
 local HttpService = game:GetService("HttpService")
 
@@ -1586,6 +1591,9 @@ local function bindSingles(rig, meta, claimed)
 						end
 					end
 
+					-- Необязательный Base-контрол у основания кости: жёсткий перенос кости + потомков
+					local baseName = type(def.Base) == "string" and def.Base ~= "" and def.Base or nil
+
 					out[#out + 1] = {
 						Name = name,
 						Bone = bone,
@@ -1596,7 +1604,10 @@ local function bindSingles(rig, meta, claimed)
 						Pole = poleName,
 						PoleLocal = poleLocal,
 						PoleRestPoint = poleRestPoint,
+						Base = baseName,
+						RestBasePoint = restCF.Position,
 						Color = def.Color,
+						BaseColor = def.BaseColor,
 						Shape = def.Shape,
 						Size = tonumber(def.Size),
 						Transparency = tonumber(def.Transparency),
@@ -2718,6 +2729,23 @@ function module.EnsureControls(rig)
 				if not pp then return false, perr end
 				single.PolePart = pp
 			end
+
+			-- Необязательный Base-контрол у основания кости: жёсткий перенос кости + потомков
+			if single.Base and single.RestBasePoint then
+				local baseColor = parseColor(single.BaseColor, limbColor("Root", "Leg", CFG.Colors.Root and CFG.Colors.Root.Leg))
+				local baseSize = (type(single.Size) == "number" and single.Size > 0) and single.Size * 0.7 or appSizes.Root
+				local bp, berr = make(
+					single.Base,
+					CFrame.new(single.RestBasePoint),
+					baseColor,
+					baseSize,
+					singleShape,
+					singleTransparency,
+					"SingleBase"
+				)
+				if not bp then return false, berr end
+				single.BasePart = bp
+			end
 		end
 	end
 
@@ -2805,11 +2833,12 @@ function module.EnsureControls(rig)
 	end
 	for _, single in ipairs(meta.Singles or {}) do
 		print(string.format(
-			"  Single %s: %s -> control=%s%s",
+			"  Single %s: %s -> control=%s%s%s",
 			tostring(single.Name),
 			tostring(single.BoneName),
 			tostring(single.Control),
-			single.Pole and (" pole=" .. tostring(single.Pole)) or ""
+			single.Pole and (" pole=" .. tostring(single.Pole)) or "",
+			single.Base and (" base=" .. tostring(single.Base)) or ""
 		))
 	end
 	for _, group in ipairs(meta.Groups or {}) do
@@ -4220,12 +4249,30 @@ local function solveSingles(rig, meta)
 			if control then
 				local parentCF = parentWorldCF(bone)
 				local restCF = parentCF * bone.CFrame
+
+				-- Необязательный Base-контрол: жёсткий перенос кости (и её потомков) в мире.
+				-- Transform хранит позицию в ЛОКАЛЬНЫХ осях кости, поэтому world-дельту
+				-- переводим обратно через restRot⁻¹.
+				local baseOffset = Vector3.zero
+				if single.Base then
+					local baseControl = getControl(rig, single.Base)
+					if baseControl then
+						baseOffset = baseControl.Position - restCF.Position
+					end
+				end
+
 				local from = restCF.Position
 				local to = control.Position
 				local deltaV = to - from
 				local dist = deltaV.Magnitude
-				if dist > 1e-3 then
-					local targetDir = deltaV / dist
+				if dist > 1e-3 or baseOffset.Magnitude > 1e-4 then
+					local targetDir
+					if dist > 1e-6 then
+						targetDir = deltaV / dist
+					else
+						-- Control в нулевой точке кости: направление берём из покоя, поворот = identity
+						targetDir = restCF:VectorToWorldSpace(single.AimLocal).Unit
+					end
 					local restDir = restCF:VectorToWorldSpace(single.AimLocal)
 					local axis = restDir:Cross(targetDir)
 					local dot = math.clamp(restDir:Dot(targetDir), -1, 1)
@@ -4241,10 +4288,10 @@ local function solveSingles(rig, meta)
 						swing = CFrame.fromAxisAngle(axis.Unit, math.acos(dot))
 					end
 
-					local total = swing
+					local total = dist > 1e-3 and swing or CFrame.new()
 					-- Необязательный Pole: доворот вокруг оси aim (signed angle между
 					-- перпендикулярами к targetDir — «где оказалась опорная ось» → «куда полюс»).
-					if single.Pole and single.PoleLocal then
+					if dist > 1e-3 and single.Pole and single.PoleLocal then
 						local poleControl = getControl(rig, single.Pole)
 						if poleControl then
 							local poleDir = poleControl.Position - from
@@ -4267,10 +4314,11 @@ local function solveSingles(rig, meta)
 					end
 
 					-- Swing/twist применяем вокруг собственного origin кости:
-					--  Transform = конjugация в локальную систему покоя (только поворот,
-					--  как rootRotation в solveLimbChain) — кость не смещается, только крутится.
+					--  Transform = конъюгация в локальную систему покоя (как rootRotation
+					--  в solveLimbChain). Перенос из Base складывается туда же.
 					local restRot = restCF.Rotation
-					bone.Transform = restRot:Inverse() * total * restRot
+					local baseLocal = restRot:Inverse() * baseOffset
+					bone.Transform = CFrame.new(baseLocal) * (restRot:Inverse() * total * restRot)
 				end
 			end
 		end

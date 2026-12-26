@@ -1,6 +1,6 @@
 --!nonstrict
 --[[
-    Utils / BoneSpineAdapter  2.3.0-unified (Спина + DK + Голова + Ноги + Руки + Свои цепочки)
+    Utils / BoneSpineAdapter  2.4.0-unified (Спина + DK + Голова + Ноги + Руки + Свои цепочки)
 
     ЕДИНЫЙ модуль костного IK для рига (логика встроена сюда, а не в надстройку):
       1. Спина (SpineChain): FABRIK + скручивание (Twist) + приоритет поясницы (LumbarPriority)
@@ -135,7 +135,7 @@
 ]]
 
 local module = {}
-module.Version = "2.3.0-unified"
+module.Version = "2.4.0-unified"
 
 local HttpService = game:GetService("HttpService")
 
@@ -2833,12 +2833,13 @@ function module.EnsureControls(rig)
 	end
 	for _, single in ipairs(meta.Singles or {}) do
 		print(string.format(
-			"  Single %s: %s -> control=%s%s%s",
+			"  Single %s: %s -> control=%s%s%s%s",
 			tostring(single.Name),
 			tostring(single.BoneName),
 			tostring(single.Control),
 			single.Pole and (" pole=" .. tostring(single.Pole)) or "",
-			single.Base and (" base=" .. tostring(single.Base)) or ""
+			single.Base and (" base=" .. tostring(single.Base)) or "",
+			single.Follow and (" follow=" .. tostring(single.Follow)) or ""
 		))
 	end
 	for _, group in ipairs(meta.Groups or {}) do

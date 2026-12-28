@@ -1,6 +1,6 @@
 --!nonstrict
 --[[
-    Utils / BoneSpineAdapter  2.6.0-unified (Спина + DK + Голова + Ноги + Руки + Свои цепочки)
+    Utils / BoneSpineAdapter  2.7.0-unified (Спина + DK + Голова + Ноги + Руки + Свои цепочки)
 
     ЕДИНЫЙ модуль костного IK для рига (логика встроена сюда, а не в надстройку):
       1. Спина (SpineChain): FABRIK + скручивание (Twist) + приоритет поясницы (LumbarPriority)
@@ -144,7 +144,7 @@
 ]]
 
 local module = {}
-module.Version = "2.6.0-unified"
+module.Version = "2.7.0-unified"
 
 local HttpService = game:GetService("HttpService")
 
@@ -1612,6 +1612,7 @@ local function bindSingles(rig, meta, claimed)
 						Control = controlName,
 						AimLocal = aimLocal,
 						RestAimPoint = restCF.Position + axisWorld * aimLength,
+						AimLength = aimLength,
 						Pole = poleName,
 						PoleLocal = poleLocal,
 						PoleRestPoint = poleRestPoint,
@@ -1751,6 +1752,7 @@ local function bindGroups(rig, meta, claimed)
 						Control = controlName,
 						AimLocal = aimLocal,
 						RestAimPoint = restCF.Position + axisWorld * aimLength,
+						AimLength = aimLength,
 						Pole = poleName,
 						PoleLocal = poleLocal,
 						PoleRestPoint = poleRestPoint,
@@ -3748,6 +3750,164 @@ function module.GetShellParts(rig)
 		table.insert(parts, ikRoot)
 	end
 	return parts
+end
+
+-- Полный сброс рига в исходное (bind-time) положение:
+-- кости в identity, IK-части в покоевые точки (пересчитанные из ТЕКУЩЕГО bind-позы),
+-- внешний фантом — к реальному HumanoidRootPart, IK ROOT — к фантому,
+-- все Motor6D внутри rig.IK: Transform → identity, C0/C1 → rest относительно текущих поз.
+-- После этого SolveRig воспроизводит ровно rest-позу — «как будто IK только что создана».
+function module.ResetAllToRest(rig)
+	local meta = module.Bind(rig)
+	if not meta then
+		return 0
+	end
+	local config = GetConfig(rig)
+	local count = 0
+
+	-- 1) Кости
+	if meta.Spine then
+		for _, bone in meta.Spine.Bones do
+			if bone and bone.Parent then
+				bone.Transform = CFrame.new()
+			end
+		end
+	end
+	if config.RigType == "Man" and meta.Dk then
+		for _, bone in meta.Dk.Bones do
+			if bone and bone.Parent then
+				bone.Transform = CFrame.new()
+			end
+		end
+	end
+	if meta.Head and meta.Head.Driver then
+		pcall(function()
+			meta.Head.Driver:Restore()
+		end)
+	end
+	for _, chain in meta.Chains do
+		if chain.Root and chain.Root.Parent then
+			chain.Root.Transform = CFrame.new()
+		end
+		if chain.Mid and chain.Mid.Parent then
+			chain.Mid.Transform = CFrame.new()
+		end
+	end
+	for _, single in ipairs(meta.Singles or {}) do
+		if single.Bone and single.Bone.Parent then
+			single.Bone.Transform = CFrame.new()
+		end
+	end
+	for _, group in ipairs(meta.Groups or {}) do
+		for _, bone in ipairs(group.Bones or {}) do
+			if bone and bone.Parent then
+				bone.Transform = CFrame.new()
+			end
+		end
+	end
+
+	-- 2) Внешний фантом → к телу; IK ROOT → к фантому
+	local ikModel = ikModelOf(rig)
+	if ikModel then
+		local phantom = findPhantomRoot(ikModel)
+		local root = getRoot(rig)
+		if phantom and root then
+			phantom.CFrame = root.CFrame
+			count += 1
+		end
+		local ikRoot = findIkRootPart(ikModel)
+		if ikRoot and phantom then
+			ikRoot.CFrame = phantom.CFrame
+			count += 1
+		end
+	end
+
+	-- 3) Части-контролы → в rest
+	local rest = restPositions(meta)
+	local function setPart(name, cf)
+		local part = name and getControl(rig, name)
+		if part and cf then
+			part.CFrame = cf
+			count += 1
+		end
+	end
+	local function setPos(name, pos)
+		if typeof(pos) == "Vector3" then
+			setPart(name, CFrame.new(pos))
+		end
+	end
+
+	if meta.Spine then
+		setPart(config.Base, rest.Base)
+		setPart(config.Target, rest.Target)
+		setPart(config.LumbarControl, rest.Lumbar)
+	end
+	if config.RigType == "Man" and meta.Dk then
+		setPart(config.DKBase, rest.DKBase)
+		setPart(config.DKTarget, rest.DKTarget)
+		setPart(config.DKMediumControl, rest.DKMedium)
+	end
+	if meta.Head and config.Head then
+		setPart(config.Head.Control, rest.Head)
+	end
+	for _, chain in meta.Chains do
+		if chain.Mesh and chain.Mesh.Parent then
+			local limbRest = restLimbPositions(rig, chain)
+			setPos(chain.Config.Target, limbRest.Target)
+			setPos(chain.Config.Pole, limbRest.Pole)
+			setPos(chain.Config.RootControl, limbRest.Root)
+		end
+	end
+	for _, single in ipairs(meta.Singles or {}) do
+		local bone = single.Bone
+		if bone and bone.Parent then
+			local restCF = parentWorldCF(bone) * bone.CFrame
+			local aimDir = restCF:VectorToWorldSpace(single.AimLocal).Unit
+			local length = single.AimLength or 1.5
+			setPos(single.Control, restCF.Position + aimDir * length)
+			if single.Pole and single.PoleLocal then
+				local poleDir = restCF:VectorToWorldSpace(single.PoleLocal).Unit
+				setPos(single.Pole, restCF.Position + poleDir * length)
+			end
+			if single.Base then
+				setPos(single.Base, restCF.Position)
+			end
+		end
+	end
+	for _, group in ipairs(meta.Groups or {}) do
+		local driver = group.Driver
+		if driver and driver.Parent then
+			local restCF = parentWorldCF(driver) * driver.CFrame
+			local aimDir = restCF:VectorToWorldSpace(group.AimLocal).Unit
+			local length = group.AimLength or 1.5
+			setPos(group.Control, restCF.Position + aimDir * length)
+			if group.Pole and group.PoleLocal then
+				local poleDir = restCF:VectorToWorldSpace(group.PoleLocal).Unit
+				setPos(group.Pole, restCF.Position + poleDir * length)
+			end
+		end
+	end
+
+	-- 4) Суставы внутри rig.IK: Transform → identity, C0/C1 → rest от текущих поз
+	if ikModel then
+		local motors = {}
+		for _, desc in ipairs(ikModel:GetDescendants()) do
+			if desc:IsA("Motor6D") and desc.Part0 and desc.Part1 then
+				if desc.Part0:IsDescendantOf(ikModel) and desc.Part1:IsDescendantOf(ikModel) then
+					table.insert(motors, desc)
+				end
+			end
+		end
+		for _, desc in ipairs(motors) do
+			desc.Transform = CFrame.new()
+			desc.C0 = desc.Part0.CFrame:ToObjectSpace(desc.Part1.CFrame)
+			desc.C1 = CFrame.new()
+		end
+		-- Вид оболочки по атрибутам (на случай, если размер/прозрачность менялись)
+		applyShellAppearance(ikModel)
+	end
+
+	return count
 end
 module.GetIkRoot = ikRootOf
 

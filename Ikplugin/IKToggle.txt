@@ -1,6 +1,6 @@
 --!nonstrict
 --[[
-    Tools / IKToggle  3.3.0-unified (Без Record IK / Bake IK)
+    Tools / IKToggle  3.4.0-unified (Без Record IK / Bake IK)
 
     Режим Live-IK внутри MoonAnimator:
       Вся логика спины, DK, головы, ног и рук теперь объединённо работает
@@ -20,10 +20,10 @@
 
     Кнопки тулбара (две):
       Toggle IK          — создать все контролы (с Motor6D по Config.IkStructure) и включить/выключить live-IK
-      Пересоздать        — для ригов, где IK уже есть: выключить IK (позы восстановить), заново создать и включить.
-                           Удобно, когда положение IK-частей сбилось в ходе анимирования.
-                           Действует на выделенные риги (или все риги сцены, если ничего не выделено);
-                           риги без rig.IK пропускаются.
+      Recreate           — for rigs with existing rig.IK: disable IK (restore pose), recreate and enable it.
+                           Handy when IK part transforms drifted while animating.
+                           Acts on selected rigs (or all scene rigs when nothing is selected);
+                           rigs without rig.IK are skipped.
 ]]
 
 local global = shared._IKRigGlobal
@@ -36,7 +36,7 @@ local BoneHandle = global.utils.IKBoneHandle
 local RunService = game:GetService("RunService")
 local SelectionService = game:GetService("Selection")
 
-print("[IK Toggle] 3.3.0-unified | spine+limbs="
+print("[IK Toggle] 3.4.0-unified | spine+limbs="
 	.. tostring(SpineAdapter and SpineAdapter.Version or "MISSING")
 	.. " | attach=" .. tostring(Attach and Attach.Version or "MISSING"))
 
@@ -96,10 +96,10 @@ local ToolController = global.classes.PluginToolController.new(toolbar, {
 	Icon = "",
 })
 
--- Кнопка «Пересоздать»: выключить IK (восстановить позу) → создать заново → включить.
+-- "Recreate" button: disable IK (restore pose) → recreate → enable.
 local RecreateController = global.classes.PluginToolController.new(toolbar, {
-	Name = "Пересоздать",
-	Description = "Выключить IK (вернуть позу), создать заново и включить — для ригов, где положение IK-частей сбилось",
+	Name = "Recreate",
+	Description = "Restore pose, recreate and re-enable IK for rigs whose IK parts drifted while animating",
 	Icon = "",
 })
 
@@ -444,7 +444,7 @@ local function startIK(rig)
 	return true
 end
 
--- Кнопка «Пересоздать»: OFF (восстановить позу) → ON (создать и включить) одним нажатием
+-- "Recreate" button: OFF (restore pose) → full reset to rest → ON (recreate & enable) in one click
 RecreateController:BindToolButton(function()
 	if not SpineAdapter then
 		warn("[IK Toggle] Utils/BoneSpineAdapter не загружен")
@@ -453,7 +453,7 @@ RecreateController:BindToolButton(function()
 
 	local targets = getToggleTargets()
 	if #targets == 0 then
-		warn("[IK Toggle] Пересоздать: не найден ни один риг: выдели риг(и) или добавь риг с Humanoid / Config в workspace")
+		warn("[IK Toggle] Recreate: no rigs found — select rig(s) or add a rig with Humanoid / Config to workspace")
 		return false
 	end
 
@@ -466,13 +466,13 @@ RecreateController:BindToolButton(function()
 		end
 
 		if not hadIk then
-			-- На риге никогда не было IK — не создаём его «заодно»
+			-- No rig.IK on this rig — never create IK "just in case"
 			skipped += 1
 		else
 			if isActive(rig) then
 				stopIK(rig, true)
 			else
-				-- IK выключена, но rig.IK есть: сначала вернуть исходную позу
+				-- IK disabled but rig.IK exists: restore pose first
 				pcall(SpineAdapter.Restore, rig)
 				if Attach and Attach.Restore then
 					pcall(Attach.Restore, rig)
@@ -482,18 +482,23 @@ RecreateController:BindToolButton(function()
 				end
 			end
 
+			-- Full reset to rest: bones, IK parts, Motor6D joints, phantom & IK ROOT
+			if SpineAdapter.ResetAllToRest then
+				pcall(SpineAdapter.ResetAllToRest, rig)
+			end
+
 			if startIK(rig) then
 				recreated += 1
 			else
-				warn("[IK Toggle] Пересоздать: не удалось включить IK для " .. rig:GetFullName())
+				warn("[IK Toggle] Recreate: failed to enable IK for " .. rig:GetFullName())
 			end
 		end
 	end
 
 	print(string.format(
-		"[IK Toggle] Пересоздать: восстановлено и включено ригов: %d%s",
+		"[IK Toggle] Recreate: restored and re-enabled %d rig(s)%s",
 		recreated,
-		skipped > 0 and (", пропущено без rig.IK: " .. skipped) or ""
+		skipped > 0 and (", skipped " .. skipped .. " without rig.IK") or ""
 	))
 	return recreated > 0
 end, false)

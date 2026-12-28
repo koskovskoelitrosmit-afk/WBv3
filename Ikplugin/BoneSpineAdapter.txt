@@ -1,6 +1,6 @@
 --!nonstrict
 --[[
-    Utils / BoneSpineAdapter  2.5.0-unified (Спина + DK + Голова + Ноги + Руки + Свои цепочки)
+    Utils / BoneSpineAdapter  2.6.0-unified (Спина + DK + Голова + Ноги + Руки + Свои цепочки)
 
     ЕДИНЫЙ модуль костного IK для рига (логика встроена сюда, а не в надстройку):
       1. Спина (SpineChain): FABRIK + скручивание (Twist) + приоритет поясницы (LumbarPriority)
@@ -144,7 +144,7 @@
 ]]
 
 local module = {}
-module.Version = "2.5.0-unified"
+module.Version = "2.6.0-unified"
 
 local HttpService = game:GetService("HttpService")
 
@@ -2233,6 +2233,42 @@ local function styleOuterPhantom(phantom)
 	return phantom
 end
 
+-- Внешний вид «оболочки» (внешний фантом HumanoidRootPart + внутренний «IK ROOT»)
+-- по тем же атрибутам, что и обычные IK-части:
+--   IKTransparency (0..1; если не задан — дефолт 0.8, как у остальных)
+--   IKSizeScale   (множитель размера; если не задан — дефолт 0.4)
+-- IKBaseSize запоминаем при первом применении, чтобы слайдер размера в панели работал.
+local SHELL_DEFAULT_TRANSPARENCY = 0.8
+local SHELL_DEFAULT_SIZE_SCALE = 0.4
+
+local function applyShellAppearance(ikModel)
+	if not ikModel then
+		return
+	end
+	for _, part in ipairs({ findPhantomRoot(ikModel), findIkRootPart(ikModel) }) do
+		if part then
+			local base = part:GetAttribute("IKBaseSize")
+			if type(base) ~= "number" or base <= 0 then
+				base = part.Size.X
+				part:SetAttribute("IKBaseSize", base)
+			end
+			local t = ikModel:GetAttribute("IKTransparency")
+			if type(t) ~= "number" then
+				t = SHELL_DEFAULT_TRANSPARENCY
+			end
+			part.Transparency = math.clamp(t, 0, 1)
+			local scale = ikModel:GetAttribute("IKSizeScale")
+			if type(scale) ~= "number" or scale <= 0 then
+				scale = SHELL_DEFAULT_SIZE_SCALE
+			end
+			local newSize = base * scale
+			if math.abs(part.Size.X - newSize) > 1e-4 then
+				part.Size = Vector3.new(newSize, newSize, newSize)
+			end
+		end
+	end
+end
+
 local function styleIkRoot(ikModel)
 	local phantom = findPhantomRoot(ikModel)
 	if phantom then
@@ -2249,6 +2285,8 @@ local function styleIkRoot(ikModel)
 	if not ikRoot then
 		return nil
 	end
+
+	applyShellAppearance(ikModel)
 
 	ikRoot.Name = "IK ROOT"
 	ikRoot.Anchored = true
@@ -2573,6 +2611,7 @@ function module.EnsureControls(rig)
 		ikModel:SetAttribute("IKSizeScale", 0.4)
 		defaultingAppearance = true
 	end
+	applyShellAppearance(ikModel)
 	if defaultingAppearance then
 		for _, desc in ipairs(ikModel:GetDescendants()) do
 			if desc:IsA("BasePart") and desc:GetAttribute("IKControl") == true then
@@ -3692,6 +3731,24 @@ local function ikRootOf(rig)
 end
 
 module.GetIkModel = ikModelOf
+
+-- Оболочка набора: внешний фантом HumanoidRootPart и внутренний «IK ROOT»
+function module.GetShellParts(rig)
+	local ikModel = ikModelOf(rig)
+	if not ikModel then
+		return {}
+	end
+	local parts = {}
+	local phantom = findPhantomRoot(ikModel)
+	if phantom then
+		table.insert(parts, phantom)
+	end
+	local ikRoot = findIkRootPart(ikModel)
+	if ikRoot then
+		table.insert(parts, ikRoot)
+	end
+	return parts
+end
 module.GetIkRoot = ikRootOf
 
 local function ikRootFollowEnabled(ikModel)

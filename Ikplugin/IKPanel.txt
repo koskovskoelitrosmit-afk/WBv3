@@ -1,6 +1,6 @@
 --!nonstrict
 --[[
-    Utils / IKPanel  1.0.0
+    Utils / IKPanel  1.1.0
 
     Программная панель IK-настроек (в игре её НЕ нужно собирать руками):
     создаётся сама при включении IK (Toggle IK) и прячется, когда IK выключен.
@@ -488,12 +488,25 @@ local dragConnections = {}
 -- ============================================================
 -- Живые применения ко всем активным ригам
 -- ============================================================
+local function allLookParts(rig)
+	local list = {}
+	for _, part in ipairs(adapter().GetControlParts(rig)) do
+		table.insert(list, part)
+	end
+	if adapter().GetShellParts then
+		for _, part in ipairs(adapter().GetShellParts(rig)) do
+			table.insert(list, part)
+		end
+	end
+	return list
+end
+
 local function applySize(rig, scale)
 	local ikModel = adapter() and adapter().GetIkModel and adapter().GetIkModel(rig)
 	if ikModel then
 		ikModel:SetAttribute("IKSizeScale", scale)
 	end
-	for _, part in ipairs(adapter().GetControlParts(rig)) do
+	for _, part in ipairs(allLookParts(rig)) do
 		local base = part:GetAttribute("IKBaseSize")
 		if type(base) ~= "number" or base <= 0 then
 			base = part.Size.X
@@ -507,7 +520,7 @@ local function applyTransparency(rig, value)
 	if ikModel then
 		ikModel:SetAttribute("IKTransparency", value)
 	end
-	for _, part in ipairs(adapter().GetControlParts(rig)) do
+	for _, part in ipairs(allLookParts(rig)) do
 		part.Transparency = value
 	end
 end
@@ -533,7 +546,7 @@ end
 
 local function setAllControlsVisible(visible, except)
 	eachActiveRig(function(rig)
-		for _, part in ipairs(adapter().GetControlParts(rig)) do
+		for _, part in ipairs(allLookParts(rig)) do
 			part.Visible = (part == except) or visible
 		end
 	end)

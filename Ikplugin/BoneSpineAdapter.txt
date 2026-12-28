@@ -1,6 +1,6 @@
 --!nonstrict
 --[[
-    Utils / BoneSpineAdapter  2.4.0-unified (Спина + DK + Голова + Ноги + Руки + Свои цепочки)
+    Utils / BoneSpineAdapter  2.5.0-unified (Спина + DK + Голова + Ноги + Руки + Свои цепочки)
 
     ЕДИНЫЙ модуль костного IK для рига (логика встроена сюда, а не в надстройку):
       1. Спина (SpineChain): FABRIK + скручивание (Twist) + приоритет поясницы (LumbarPriority)
@@ -40,6 +40,8 @@
     НАСТРОЙКА ВИДА IK-ЧАСТЕЙ (Config.Appearance в конфиге рига):
       module.Appearance = {
           Transparency = 0.15,                 -- общая прозрачность (0 = видно, 1 = не видно)
+                                         --   (дефолт плагина: 0.8 через атрибут rig.IK "IKTransparency",
+                                         --    и 0.4-множитель размера через "IKSizeScale", если не заданы)
           Sizes  = { Base = 0.9, Target = 0.8, Lumbar = 0.8, Head = 0.8,
                      LimbTarget = 0.6, Pole = 0.4, Root = 0.4 },
           Colors = { Base = Color3.fromRGB(255,94,94), Target = Color3.fromRGB(255,214,79),
@@ -142,7 +144,7 @@
 ]]
 
 local module = {}
-module.Version = "2.4.0-unified"
+module.Version = "2.5.0-unified"
 
 local HttpService = game:GetService("HttpService")
 
@@ -2554,6 +2556,38 @@ function module.EnsureControls(rig)
 	local ikModel, ikErr = getOrCreateIkModel(rig)
 	if not ikModel then
 		return false, ikErr
+	end
+
+	-- Дефолтный вид IK-частей: мелкие (IKSizeScale = 0.4) и почти прозрачные (IKTransparency = 0.8),
+	-- если пользователь ещё не задал свои значения через панель (атрибуты на rig.IK)
+	-- и риг не переопределяет прозрачность своим Config.Appearance.
+	local config = GetConfig(rig)
+	local configTransparency = type(config.Appearance) == "table" and tonumber(config.Appearance.Transparency) or nil
+
+	local defaultingAppearance = false
+	if ikModel:GetAttribute("IKTransparency") == nil and configTransparency == nil then
+		ikModel:SetAttribute("IKTransparency", 0.8)
+		defaultingAppearance = true
+	end
+	if ikModel:GetAttribute("IKSizeScale") == nil then
+		ikModel:SetAttribute("IKSizeScale", 0.4)
+		defaultingAppearance = true
+	end
+	if defaultingAppearance then
+		for _, desc in ipairs(ikModel:GetDescendants()) do
+			if desc:IsA("BasePart") and desc:GetAttribute("IKControl") == true then
+				local t = ikModel:GetAttribute("IKTransparency")
+				if type(t) == "number" then
+					desc.Transparency = t
+				end
+				local base = desc:GetAttribute("IKBaseSize")
+				local scale = ikModel:GetAttribute("IKSizeScale")
+				if type(base) == "number" and base > 0 and type(scale) == "number" then
+					local s2 = base * scale
+					desc.Size = Vector3.new(s2, s2, s2)
+				end
+			end
+		end
 	end
 
 	local appearance = getAppearance(rig)

@@ -1,6 +1,6 @@
 --!nonstrict
 --[[
-    Tools / IKToggle  3.4.1-unified (Без Record IK / Bake IK)
+    Tools / IKToggle  3.5.0-unified (Без Record IK / Bake IK)
 
     Режим Live-IK внутри MoonAnimator:
       Вся логика спины, DK, головы, ног и рук теперь объединённо работает
@@ -20,7 +20,8 @@
 
     Кнопки тулбара (две):
       Toggle IK          — создать все контролы (с Motor6D по Config.IkStructure) и включить/выключить live-IK
-      Recreate           — for rigs with existing rig.IK: disable IK (restore pose), recreate and enable it.
+      Recreate           — for rigs with existing rig.IK: disable IK (restore pose), DELETE rig.IK,
+                           rebuild it from scratch and re-enable it.
                            Handy when IK part transforms drifted while animating.
                            Acts on selected rigs (or all scene rigs when nothing is selected);
                            rigs without rig.IK are skipped.
@@ -36,7 +37,7 @@ local BoneHandle = global.utils.IKBoneHandle
 local RunService = game:GetService("RunService")
 local SelectionService = game:GetService("Selection")
 
-print("[IK Toggle] 3.4.1-unified | spine+limbs="
+print("[IK Toggle] 3.5.0-unified | spine+limbs="
 	.. tostring(SpineAdapter and SpineAdapter.Version or "MISSING")
 	.. " | attach=" .. tostring(Attach and Attach.Version or "MISSING"))
 
@@ -96,10 +97,10 @@ local ToolController = global.classes.PluginToolController.new(toolbar, {
 	Icon = "",
 })
 
--- "Recreate" button: disable IK (restore pose) → recreate → enable.
+-- "Recreate" button: disable IK (restore pose) → delete rig.IK → rebuild from scratch → enable.
 local RecreateController = global.classes.PluginToolController.new(toolbar, {
 	Name = "Recreate",
-	Description = "Restore pose, recreate and re-enable IK for rigs whose IK parts drifted while animating",
+	Description = "Restore pose, delete and rebuild rig.IK from scratch, re-enable — for rigs whose IK parts drifted",
 	Icon = "",
 })
 
@@ -444,7 +445,7 @@ local function startIK(rig)
 	return true
 end
 
--- "Recreate" button: OFF (restore pose) → full reset to rest → ON (recreate & enable) in one click
+-- "Recreate" button: OFF (restore pose) → rig.IK deleted & rebuilt from scratch → ON in one click
 RecreateController:BindToolButton(function()
 	if not SpineAdapter then
 		warn("[IK Toggle] Utils/BoneSpineAdapter не загружен")
@@ -482,17 +483,60 @@ RecreateController:BindToolButton(function()
 				end
 			end
 
-			-- Full reset to rest: bones, IK parts, Motor6D joints, phantom & IK ROOT
-			if SpineAdapter.ResetAllToRest then
-				local okReset, resetErr = pcall(SpineAdapter.ResetAllToRest, rig)
-				if not okReset then
-					warn("[IK Toggle] Recreate: full reset failed — " .. tostring(resetErr))
+			-- Запоминаем ObjectValue-ссылки на части rig.IK (например custom-привязки
+			-- и IKAttach-дескрипторы на контролы): после удаления переназначим на одноимённые новые
+			local retargets = {}
+			local oldIk = nil
+			if SpineAdapter.GetIkModel then
+				local okGet, ikModel = pcall(SpineAdapter.GetIkModel, rig)
+				if okGet then
+					oldIk = ikModel
+				end
+			end
+			if oldIk then
+				for _, desc in ipairs(rig:GetDescendants()) do
+					if not desc:IsDescendantOf(oldIk) then
+						for _, child in ipairs(desc:GetChildren()) do
+							if child:IsA("ObjectValue") and child.Value and child.Value:IsA("BasePart")
+								and child.Value:IsDescendantOf(oldIk) then
+								table.insert(retargets, { value = child, targetName = child.Value.Name })
+							end
+						end
+					end
+				end
+			end
+
+			-- Удалить rig.IK и создать заново с нуля: свежий набор всегда в rest
+			if SpineAdapter.RecreateIkRig then
+				local okRecreate, recreateErr = pcall(SpineAdapter.RecreateIkRig, rig)
+				if not okRecreate then
+					warn("[IK Toggle] Recreate: не удалось пересоздать rig.IK — " .. tostring(recreateErr))
 				end
 			else
-				warn("[IK Toggle] Recreate: BoneSpineAdapter.ResetAllToRest не найден — нужен адаптер версии 2.7.1+")
+				warn("[IK Toggle] Recreate: BoneSpineAdapter.RecreateIkRig не найден — нужен адаптер версии 2.8.0+")
 			end
 
 			if startIK(rig) then
+				-- Переносим ссылки на новые одноимённые части rig.IK
+				if #retargets > 0 and SpineAdapter.GetIkModel then
+					local okGet, newIk = pcall(SpineAdapter.GetIkModel, rig)
+					if okGet and newIk then
+						local relinked = 0
+						for _, item in ipairs(retargets) do
+							local newTarget = newIk:FindFirstChild(item.targetName, true)
+							if newTarget then
+								item.value.Value = newTarget
+								relinked += 1
+							end
+						end
+						if relinked > 0 then
+							print(string.format("[IK Toggle] Recreate: переназначено ссылок на новые части rig.IK: %d", relinked))
+						end
+						if relinked < #retargets then
+							warn(string.format("[IK Toggle] Recreate: не удалось переназначить %d ссылок (одноимённая часть не найдена)", #retargets - relinked))
+						end
+					end
+				end
 				recreated += 1
 			else
 				warn("[IK Toggle] Recreate: failed to enable IK for " .. rig:GetFullName())

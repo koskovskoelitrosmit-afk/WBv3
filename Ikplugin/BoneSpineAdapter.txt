@@ -1,6 +1,8 @@
 --!nonstrict
 --[[
-    Utils / BoneSpineAdapter  2.8.0-unified (Спина + DK + Голова + Ноги + Руки + Свои цепочки)
+    Utils / BoneSpineAdapter  2.8.1-unified (Спина + DK + Голова + Ноги + Руки + Свои цепочки)
+
+    2.8.1-unified: код пересоздания rig.IK (RecreateIkRig / ResetAllToRest, 2.7.x–2.8.0) удалён.
 
     ЕДИНЫЙ модуль костного IK для рига (логика встроена сюда, а не в надстройку):
       1. Спина (SpineChain): FABRIK + скручивание (Twist) + приоритет поясницы (LumbarPriority)
@@ -144,7 +146,7 @@
 ]]
 
 local module = {}
-module.Version = "2.8.0-unified"
+module.Version = "2.8.1-unified"
 
 local HttpService = game:GetService("HttpService")
 
@@ -1612,7 +1614,6 @@ local function bindSingles(rig, meta, claimed)
 						Control = controlName,
 						AimLocal = aimLocal,
 						RestAimPoint = restCF.Position + axisWorld * aimLength,
-						AimLength = aimLength,
 						Pole = poleName,
 						PoleLocal = poleLocal,
 						PoleRestPoint = poleRestPoint,
@@ -1752,7 +1753,6 @@ local function bindGroups(rig, meta, claimed)
 						Control = controlName,
 						AimLocal = aimLocal,
 						RestAimPoint = restCF.Position + axisWorld * aimLength,
-						AimLength = aimLength,
 						Pole = poleName,
 						PoleLocal = poleLocal,
 						PoleRestPoint = poleRestPoint,
@@ -3751,44 +3751,6 @@ function module.GetShellParts(rig)
 	end
 	return parts
 end
-
--- Атрибуты оболочки, которые переносим на свежую rig.IK при пересоздании,
--- чтобы набор выглядел так же, как пользователь настроил (панель IK Tools).
-local SHELL_KEEP_ATTRS = { "IKTransparency", "IKSizeScale", "IKShape" }
-
--- Пересоздание rig.IK «с нуля»: удаляет старую модель целиком (все части, суставы,
--- Motor6D, phantom и IK ROOT) и создаёт свежую оболочку. Контролы дальше создаёт
--- EnsureControls — поэтому после пересоздания набор выглядит так, будто IK только что включили.
--- Оформление (размер/прозрачность/форма из панели) сохраняется и переносится.
--- Возвращает true, либо false + причина.
-function module.RecreateIkRig(rig)
-	if not rig or not rig:IsA("Model") then
-		return false, "выделен не Model"
-	end
-	local keep = {}
-	local old = ikModelOf(rig)
-	if old then
-		for _, key in ipairs(SHELL_KEEP_ATTRS) do
-			local value = old:GetAttribute(key)
-			if value ~= nil then
-				keep[key] = value
-			end
-		end
-		-- Кэш привязки ссылается на кости рига; части rig.IK умирают вместе с моделью — чистим всегда
-		cache[rig] = nil
-		old:Destroy()
-	end
-	local ikModel, err = getOrCreateIkModel(rig)
-	if not ikModel then
-		return false, err
-	end
-	for key, value in pairs(keep) do
-		ikModel:SetAttribute(key, value)
-	end
-	applyShellAppearance(ikModel)
-	return true
-end
-
 module.GetIkRoot = ikRootOf
 
 local function ikRootFollowEnabled(ikModel)

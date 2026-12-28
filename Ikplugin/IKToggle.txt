@@ -1,6 +1,6 @@
 --!nonstrict
 --[[
-    Tools / IKToggle  3.4.0-unified (Без Record IK / Bake IK)
+    Tools / IKToggle  3.4.1-unified (Без Record IK / Bake IK)
 
     Режим Live-IK внутри MoonAnimator:
       Вся логика спины, DK, головы, ног и рук теперь объединённо работает
@@ -36,7 +36,7 @@ local BoneHandle = global.utils.IKBoneHandle
 local RunService = game:GetService("RunService")
 local SelectionService = game:GetService("Selection")
 
-print("[IK Toggle] 3.4.0-unified | spine+limbs="
+print("[IK Toggle] 3.4.1-unified | spine+limbs="
 	.. tostring(SpineAdapter and SpineAdapter.Version or "MISSING")
 	.. " | attach=" .. tostring(Attach and Attach.Version or "MISSING"))
 
@@ -484,7 +484,12 @@ RecreateController:BindToolButton(function()
 
 			-- Full reset to rest: bones, IK parts, Motor6D joints, phantom & IK ROOT
 			if SpineAdapter.ResetAllToRest then
-				pcall(SpineAdapter.ResetAllToRest, rig)
+				local okReset, resetErr = pcall(SpineAdapter.ResetAllToRest, rig)
+				if not okReset then
+					warn("[IK Toggle] Recreate: full reset failed — " .. tostring(resetErr))
+				end
+			else
+				warn("[IK Toggle] Recreate: BoneSpineAdapter.ResetAllToRest не найден — нужен адаптер версии 2.7.1+")
 			end
 
 			if startIK(rig) then

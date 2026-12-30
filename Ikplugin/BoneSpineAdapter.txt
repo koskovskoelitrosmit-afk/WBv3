@@ -1,6 +1,8 @@
 --!nonstrict
 --[[
-    Utils / BoneSpineAdapter  2.8.1-unified (Спина + DK + Голова + Ноги + Руки + Свои цепочки)
+    Utils / BoneSpineAdapter  2.8.2-unified (Спина + DK + Голова + Ноги + Руки + Свои цепочки)
+
+    2.8.2-unified: исправлен самопроизвольный дрейф IK-частей — убрано запекание позы в Motor6D.C0 каждый кадр.
 
     2.8.1-unified: код пересоздания rig.IK (RecreateIkRig / ResetAllToRest, 2.7.x–2.8.0) удалён.
 
@@ -146,7 +148,7 @@
 ]]
 
 local module = {}
-module.Version = "2.8.1-unified"
+module.Version = "2.8.2-unified"
 
 local HttpService = game:GetService("HttpService")
 
@@ -3823,8 +3825,8 @@ end
 
 -- решает дерево Motor6D внутри rig.IK от синего HumanoidRootPart к IK ROOT и IK-частям.
 -- Формула повторяет позу Motor6D: Part1 = Part0 * C0 * Transform * C1⁻¹.
--- После прохода фиксируем C0 для joints с Transform = identity,
--- чтобы ручные перемещения плагина не откатывались на следующий кадр.
+-- ВАЖНО: C0 здесь НЕ перезаписывается — обратное «запекание позы в сустав»
+-- накапливало плавающую ошибку каждый кадр (части медленно «разъезжались» сами по себе).
 local function solveIkModelJointTree(ikModel, rootPart)
 	local motorsByPart0 = {}
 	for _, desc in ipairs(ikModel:GetDescendants()) do
@@ -3854,17 +3856,6 @@ local function solveIkModelJointTree(ikModel, rootPart)
 				motor.Part1.CFrame = world
 				solved[motor.Part1] = world
 				table.insert(queue, motor.Part1)
-			end
-		end
-	end
-
-	-- Запоминаем ТЕКУЩУЮ относительную позу как новую «покой» для joints,
-	-- которые в этот момент не анимируются редактором (Transform == Identity).
-	for _, desc in ipairs(ikModel:GetDescendants()) do
-		if desc:IsA("Motor6D") and desc.Part0 and desc.Part1 and desc.Transform == CFrame.new() then
-			if desc.Part0:IsDescendantOf(ikModel) and desc.Part1:IsDescendantOf(ikModel) then
-				local c1 = desc.C1 or CFrame.new()
-				desc.C0 = desc.Part0.CFrame:Inverse() * desc.Part1.CFrame * c1
 			end
 		end
 	end

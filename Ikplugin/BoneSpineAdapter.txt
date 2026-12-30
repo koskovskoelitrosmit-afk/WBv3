@@ -1,6 +1,8 @@
 --!nonstrict
 --[[
-    Utils / BoneSpineAdapter  2.8.2-unified (Спина + DK + Голова + Ноги + Руки + Свои цепочки)
+    Utils / BoneSpineAdapter  2.9.0-unified (Спина + DK + Голова + Ноги + Руки + Свои цепочки)
+
+    2.9.0-unified: новая module.ResetToRest — возврат всех IK-частей и суставов в нулевое (rest) положение.
 
     2.8.2-unified: исправлен самопроизвольный дрейф IK-частей — убрано запекание позы в Motor6D.C0 каждый кадр.
 
@@ -148,7 +150,7 @@
 ]]
 
 local module = {}
-module.Version = "2.8.2-unified"
+module.Version = "2.9.0-unified"
 
 local HttpService = game:GetService("HttpService")
 
@@ -3753,6 +3755,209 @@ function module.GetShellParts(rig)
 	end
 	return parts
 end
+-- Полный возврат IK в исходное нулевое положение (кнопка «Reset IK»):
+-- кости в identity, IK-части в покоевые точки (пересчитанные из ТЕКУЩЕЙ bind-позы),
+-- внешний фантом — к реальному HumanoidRootPart, IK ROOT — к фантому,
+-- все Motor6D внутри rig.IK: Transform → identity, C0/C1 → rest относительно текущих поз.
+-- Анимация рига не трогается; IK включать заново не нужно.
+-- Каждый этап выполняется независимо: одна упавшая часть не должна оставлять сброшенным полрига.
+function module.ResetToRest(rig)
+	local meta = module.Bind(rig)
+	if not meta then
+		warn("[BoneSpineAdapter] ResetToRest: Bind не смог привязать риг " .. tostring(rig))
+		return 0
+	end
+	local config = GetConfig(rig)
+	local count = 0
+	local function section(name, fn)
+		local ok, err = pcall(fn)
+		if not ok then
+			warn(string.format("[BoneSpineAdapter] ResetToRest: этап '%s' упал: %s", name, tostring(err)))
+		end
+	end
+
+	-- 1) Кости
+	section("bones", function()
+		if meta.Spine then
+			for _, bone in meta.Spine.Bones do
+				if bone and bone.Parent then
+					bone.Transform = CFrame.new()
+				end
+			end
+		end
+		if config.RigType == "Man" and meta.Dk then
+			for _, bone in meta.Dk.Bones do
+				if bone and bone.Parent then
+					bone.Transform = CFrame.new()
+				end
+			end
+		end
+		if meta.Head and meta.Head.Driver then
+			pcall(function()
+				meta.Head.Driver:Restore()
+			end)
+		end
+		for _, chain in meta.Chains do
+			if chain.Root and chain.Root.Parent then
+				chain.Root.Transform = CFrame.new()
+			end
+			if chain.Mid and chain.Mid.Parent then
+				chain.Mid.Transform = CFrame.new()
+			end
+		end
+		for _, single in ipairs(meta.Singles or {}) do
+			if single.Bone and single.Bone.Parent then
+				single.Bone.Transform = CFrame.new()
+			end
+		end
+		for _, group in ipairs(meta.Groups or {}) do
+			for _, bone in ipairs(group.Bones or {}) do
+				if bone and bone.Parent then
+					bone.Transform = CFrame.new()
+				end
+			end
+		end
+	end)
+
+	-- 2) Внешний фантом → к телу; IK ROOT → к фантому
+	local ikModel = ikModelOf(rig)
+	section("shell", function()
+		if ikModel then
+			local phantom = findPhantomRoot(ikModel)
+			local root = getRoot(rig)
+			if phantom and root then
+				phantom.CFrame = root.CFrame
+				count += 1
+			end
+			local ikRoot = findIkRootPart(ikModel)
+			if ikRoot and phantom then
+				ikRoot.CFrame = phantom.CFrame
+				count += 1
+			end
+		end
+	end)
+
+	-- 3) Части-контролы → в rest
+	section("controls", function()
+		local rest = restPositions(meta)
+		local moved = {}
+		local missed = {}
+		local function setPart(name, cf)
+			local part = name and getControl(rig, name)
+			if part and cf then
+				part.CFrame = cf
+				count += 1
+				table.insert(moved, name)
+			elseif name then
+				table.insert(missed, name .. (part and " (rest пуст)" or " (не найдена в rig.IK)"))
+			end
+		end
+		local function setPos(name, pos)
+			if typeof(pos) == "Vector3" then
+				setPart(name, CFrame.new(pos))
+			elseif name then
+				table.insert(missed, tostring(name) .. " (rest не Vector3)")
+			end
+		end
+
+		if meta.Spine then
+			setPart(config.Base, rest.Base)
+			setPart(config.Target, rest.Target)
+			setPart(config.LumbarControl, rest.Lumbar)
+		end
+		if config.RigType == "Man" and meta.Dk then
+			setPart(config.DKBase, rest.DKBase)
+			setPart(config.DKTarget, rest.DKTarget)
+			setPart(config.DKMediumControl, rest.DKMedium)
+		end
+		if meta.Head and config.Head then
+			setPart(config.Head.Control, rest.Head)
+		end
+		for _, chain in meta.Chains do
+			if chain.Mesh and chain.Mesh.Parent then
+				local limbRest = restLimbPositions(rig, chain)
+				setPos(chain.Config.Target, limbRest.Target)
+				setPos(chain.Config.Pole, limbRest.Pole)
+				if CFG.RootControlsEnabled then
+					setPos(chain.Config.RootControl, limbRest.Root)
+				end
+			end
+		end
+		for _, single in ipairs(meta.Singles or {}) do
+			local bone = single.Bone
+			if bone and bone.Parent then
+				local restCF = parentWorldCF(bone) * bone.CFrame
+				local aimLocal = single.AimLocal or Vector3.new(0, 1, 0)
+				local aimDir = restCF:VectorToWorldSpace(aimLocal)
+				if aimDir.Magnitude < 1e-6 then
+					aimDir = restCF.LookVector
+				end
+				aimDir = aimDir.Unit
+				local length = single.AimLength or 1.5
+				setPos(single.Control, restCF.Position + aimDir * length)
+				if single.Pole and single.PoleLocal then
+					local poleDir = restCF:VectorToWorldSpace(single.PoleLocal)
+					if poleDir.Magnitude > 1e-6 then
+						setPos(single.Pole, restCF.Position + poleDir.Unit * length)
+					end
+				end
+				if single.Base then
+					setPos(single.Base, restCF.Position)
+				end
+			end
+		end
+		for _, group in ipairs(meta.Groups or {}) do
+			local driver = group.Driver
+			if driver and driver.Parent then
+				local restCF = parentWorldCF(driver) * driver.CFrame
+				local aimLocal = group.AimLocal or Vector3.new(0, 1, 0)
+				local aimDir = restCF:VectorToWorldSpace(aimLocal)
+				if aimDir.Magnitude < 1e-6 then
+					aimDir = restCF.LookVector
+				end
+				aimDir = aimDir.Unit
+				local length = group.AimLength or 1.5
+				setPos(group.Control, restCF.Position + aimDir * length)
+				if group.Pole and group.PoleLocal then
+					local poleDir = restCF:VectorToWorldSpace(group.PoleLocal)
+					if poleDir.Magnitude > 1e-6 then
+						setPos(group.Pole, restCF.Position + poleDir.Unit * length)
+					end
+				end
+			end
+		end
+
+		print(string.format("[BoneSpineAdapter] ResetToRest: сброшено %d частей: %s", #moved, table.concat(moved, ", ")))
+		if #missed > 0 then
+			warn("[BoneSpineAdapter] ResetToRest: не сброшены: " .. table.concat(missed, ", "))
+		end
+	end)
+
+	-- 4) Суставы внутри rig.IK: Transform → identity, C0/C1 → rest от текущих поз
+	section("motors", function()
+		if ikModel then
+			local motors = {}
+			for _, desc in ipairs(ikModel:GetDescendants()) do
+				if desc:IsA("Motor6D") and desc.Part0 and desc.Part1 then
+					if desc.Part0:IsDescendantOf(ikModel) and desc.Part1:IsDescendantOf(ikModel) then
+						table.insert(motors, desc)
+					end
+				end
+			end
+			for _, desc in ipairs(motors) do
+				desc.Transform = CFrame.new()
+				desc.C0 = desc.Part0.CFrame:ToObjectSpace(desc.Part1.CFrame)
+				desc.C1 = CFrame.new()
+			end
+			-- Вид оболочки по атрибутам (на случай, если размер/прозрачность менялись)
+			applyShellAppearance(ikModel)
+			print(string.format("[BoneSpineAdapter] ResetToRest: суставов сброшено: %d", #motors))
+		end
+	end)
+
+	return count
+end
+
 module.GetIkRoot = ikRootOf
 
 local function ikRootFollowEnabled(ikModel)

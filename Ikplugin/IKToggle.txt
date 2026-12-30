@@ -1,8 +1,9 @@
 --!nonstrict
 --[[
-    Tools / IKToggle  3.6.0-unified (Без Record IK / Bake IK)
+    Tools / IKToggle  3.7.0-unified (Без Record IK / Bake IK)
 
     3.6.0-unified: кнопка Recreate убрана — пересоздание rig.IK не давало нужного результата.
+    3.7.0-unified: кнопка «Reset IK» рядом с Toggle IK — возвращает IK-части и суставы в rest.
 
     Режим Live-IK внутри MoonAnimator:
       Вся логика спины, DK, головы, ног и рук теперь объединённо работает
@@ -20,8 +21,9 @@
       Решение (solve) идёт по ВСЕМ активным ригам из одного Heartbeat/PreRender-подключения,
       список активных хранится в shared._IKRigGlobal.state.activeRigs.
 
-    Кнопки тулбара (только одна):
+    Кнопки тулбара:
       Toggle IK          — создать все контролы (с Motor6D по Config.IkStructure) и включить/выключить live-IK
+      Reset IK           — вернуть IK-части и суставы в исходное нулевое (rest) положение
 ]]
 
 local global = shared._IKRigGlobal
@@ -34,7 +36,7 @@ local BoneHandle = global.utils.IKBoneHandle
 local RunService = game:GetService("RunService")
 local SelectionService = game:GetService("Selection")
 
-print("[IK Toggle] 3.6.0-unified | spine+limbs="
+print("[IK Toggle] 3.7.0-unified | spine+limbs="
 	.. tostring(SpineAdapter and SpineAdapter.Version or "MISSING")
 	.. " | attach=" .. tostring(Attach and Attach.Version or "MISSING"))
 
@@ -91,6 +93,13 @@ end
 local ToolController = global.classes.PluginToolController.new(toolbar, {
 	Name = "Toggle IK",
 	Description = "Live bone IK (Спина + Ноги + Руки) внутри MoonAnimator",
+	Icon = "",
+})
+
+-- "Reset IK" button: вернуть IK-части в исходное нулевое (rest) положение
+local ResetController = global.classes.PluginToolController.new(toolbar, {
+	Name = "Reset IK",
+	Description = "Snap IK parts back to their rest (zero) position",
 	Icon = "",
 })
 
@@ -483,6 +492,51 @@ ToolController:BindToolButton(function()
 	return started > 0
 end, false)
 
+-- "Reset IK": bones → identity, IK-части → rest, Motor6D rig.IK → rest.
+-- Риги без rig.IK пропускаются; состояние IK (включена/выключена) не меняется.
+ResetController:BindToolButton(function()
+	if not SpineAdapter then
+		warn("[IK Toggle] Utils/BoneSpineAdapter не загружен")
+		return false
+	end
+
+	local targets = getToggleTargets()
+	if #targets == 0 then
+		warn("[IK Toggle] Reset IK: no rigs found — select rig(s) or add a rig with Humanoid / Config to workspace")
+		return false
+	end
+
+	local reset, skipped = 0, 0
+	for _, rig in ipairs(targets) do
+		local hasIk = false
+		if SpineAdapter.GetIkModel then
+			local ok, ikModel = pcall(SpineAdapter.GetIkModel, rig)
+			hasIk = ok and ikModel ~= nil
+		end
+
+		if not hasIk then
+			-- No rig.IK on this rig — nothing to reset
+			skipped += 1
+		elseif SpineAdapter.ResetToRest then
+			local okReset, resetErr = pcall(SpineAdapter.ResetToRest, rig)
+			if okReset then
+				reset += 1
+			else
+				warn("[IK Toggle] Reset IK: full reset failed — " .. tostring(resetErr))
+			end
+		else
+			warn("[IK Toggle] Reset IK: BoneSpineAdapter.ResetToRest not found — need adapter 2.9.0+")
+		end
+	end
+
+	print(string.format(
+		"[IK Toggle] Reset IK: restored rest pose on %d rig(s)%s",
+		reset,
+		skipped > 0 and (", skipped " .. skipped .. " without rig.IK") or ""
+	))
+	return reset > 0
+end, false)
+
 ToolController:RegisterEvent(SelectionService.SelectionChanged, function()
 	updateFrames()
 end)
@@ -496,6 +550,7 @@ ToolController:BindToUnload(function()
 	BoneHandle = nil
 	state = nil
 	ToolController = nil
+	ResetController = nil
 end)
 
 return ToolController
